@@ -35,7 +35,7 @@
 
 import sys
 
-from proot_distro.message import log_error, crit_error
+from proot_distro.message import crit_error
 from proot_distro.names import require_valid_name
 from proot_distro.operation_errors import (
     AlreadyExistsFailure, BusyFailure, NotFoundFailure, OperationFailure,
@@ -61,6 +61,9 @@ def command_rename(args) -> None:
         crit_error(str(exc))
         sys.exit(1)
     except OperationFailure as exc:
-        reporter = log_error if str(exc).startswith("Failed") else crit_error
-        reporter(str(exc))
+        # A rename that was under way and failed the service reports
+        # itself and marks. What reaches here unreported is a refusal --
+        # a container whose storage is not usable -- printed as one.
+        if not getattr(exc, "reported", False):
+            crit_error(str(exc))
         sys.exit(1)

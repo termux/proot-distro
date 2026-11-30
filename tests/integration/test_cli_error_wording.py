@@ -31,10 +31,12 @@ from proot_distro.commands.sync import command_sync
 from proot_distro.constants import CONTAINERS_DIR, PROGRAM_NAME
 from proot_distro.helpers.docker import cache
 from proot_distro.helpers.docker.media import OCI_LAYER_MEDIA, canonical_json
+from proot_distro.operation_errors import OperationFailure
 from proot_distro.operations import build as build_service
 from proot_distro.operations import cache as cache_service
 from proot_distro.operations import containers as containers_service
 from proot_distro.operations import images as images_service
+from proot_distro.operations.context import OperationContext
 
 FINISHED_WITH_ERRORS = (
     "Finished with errors. Some files probably were not deleted."
@@ -137,6 +139,65 @@ def test_rename_refusals_end_their_sentences(capsys):
     err = _exits(command_rename, capsys, orig_name="first",
                  new_name="second")
     _refused(err, "container 'second' already exists.\n")
+
+
+def _refuse_the_rename(monkeypatch):
+    """Have rename(2) of containers/first refuse, as EACCES does."""
+    real_rename = os.rename
+
+    def rename(src, dst, *args, **kwargs):
+        if (src, dst) == ("first", "moved"):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", rename)
+
+
+def test_rename_that_failed_under_way_is_reported_by_the_service(
+        monkeypatch):
+    """Regression: the command chose the form by the message's wording.
+
+    It printed a failure as "[!]" when the message began with "Failed"
+    and as a refusal otherwise. The service now says a rename that was
+    under way and failed itself, and marks it, as the other services
+    do with what fails partway through their work.
+    """
+    builders.make_container("first")
+    _refuse_the_rename(monkeypatch)
+    events = []
+    context = OperationContext(
+        emit=lambda kind, message, _phase, _resource: events.append(
+            (kind, message)
+        ),
+    )
+    with pytest.raises(OperationFailure) as exc:
+        containers_service.rename_container("first", "moved",
+                                            context=context)
+    message = "Failed to rename container: [Errno 13] Permission denied"
+    assert str(exc.value) == message
+    assert getattr(exc.value, "reported", False)
+    assert events[-1] == ("error", message)
+
+
+def test_rename_that_failed_under_way_says_so_once_as_before(
+        capsys, monkeypatch):
+    builders.make_container("first")
+    _refuse_the_rename(monkeypatch)
+    err = _exits(command_rename, capsys, orig_name="first", new_name="moved")
+    assert "[!] Failed to rename container: [Errno 13] Permission denied" in err
+    assert err.count("Failed to rename container") == 1
+    assert "Error:" not in err
+
+
+def test_rename_onto_an_unusable_entry_is_refused_as_an_error(
+        tmp_path, capsys):
+    """The entry under the new name is a link the walk will not follow."""
+    builders.make_container("first")
+    os.symlink(str(tmp_path), os.path.join(CONTAINERS_DIR, "planted"))
+    err = _exits(command_rename, capsys, orig_name="first",
+                 new_name="planted")
+    assert "Error: the storage of container 'planted' is not usable" in err
+    assert "[!]" not in err
 
 
 # --- refusals are "Error: ..." ---------------------------------------------

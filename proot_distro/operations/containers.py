@@ -166,7 +166,7 @@ def _rename_locked(
     try:
         containers_fd = statedir.open_state_dir(CONTAINERS_DIR, create=True)
     except OSError as exc:
-        raise OperationFailure(f"Failed to rename container: {exc}") from exc
+        raise _rename_failure(exc, new_name, context) from exc
     try:
         try:
             os.rename(
@@ -174,9 +174,7 @@ def _rename_locked(
                 src_dir_fd=containers_fd, dst_dir_fd=containers_fd,
             )
         except OSError as exc:
-            raise OperationFailure(
-                f"Failed to rename container: {exc}"
-            ) from exc
+            raise _rename_failure(exc, new_name, context) from exc
         try:
             rootfs_fd = dirfd.descend_at(
                 containers_fd, (new_name, "rootfs")
@@ -198,6 +196,22 @@ def _rename_locked(
         "Finished renaming the container.",
         phase="rename", resource=new_name,
     )
+
+
+def _rename_failure(exc, new_name, context) -> OperationFailure:
+    """Report a rename that was under way and failed; return it marked.
+
+    Said here, as an "[!]" line after "Renaming ... to ...", and marked
+    `reported`: the command prints a failure nobody reported as the
+    refusal it is ("Error: ..."). It used to tell the two apart by
+    whether the message began with "Failed", which held only for as
+    long as no refusal was worded that way and no failure otherwise.
+    """
+    message = f"Failed to rename container: {exc}"
+    context.error(message, phase="rename", resource=new_name)
+    failure = OperationFailure(message)
+    failure.reported = True
+    return failure
 
 
 __all__ = (
