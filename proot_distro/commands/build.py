@@ -27,17 +27,11 @@ from proot_distro.commands.install import _print_install_summary
 from proot_distro.constants import PROGRAM_NAME
 from proot_distro.helpers.dockerfile import MAX_DOCKERFILE_BYTES
 from proot_distro.message import C, crit_error, log_error, msg
-from proot_distro.operation_errors import (
-    AlreadyExistsFailure,
-    BusyFailure,
-    NotFoundFailure,
-)
 from proot_distro.operations.build import (
     _derive_tag_from_path,
     build_image,
 )
 from proot_distro.operations.context import OperationContext
-from proot_distro.operations.errors import BuildValidationFailure
 from proot_distro.progress import fmt_size
 
 
@@ -75,22 +69,23 @@ def command_build(args) -> None:
                 verbose=bool(getattr(args, "verbose", False))
             ),
         )
-    except (AlreadyExistsFailure, BusyFailure, BuildValidationFailure,
-            NotFoundFailure) as exc:
-        if not getattr(exc, "reported", False):
-            crit_error(str(exc))
-        sys.exit(1)
     except RuntimeError as exc:
-        # Every build failure is an OperationFailure, but --install-as
-        # passes on whatever install_container() raises: an image with
-        # no filesystem layer is refused with a plain RuntimeError, and
-        # one whose cached layers went missing after the build is pulled
+        # Every failure, not only OperationFailure: --install-as passes on
+        # whatever install_container() raises, and an image with no
+        # filesystem layer is refused with a plain RuntimeError, while one
+        # whose cached layers went missing after the build is pulled
         # again, which can end in IntegrityFailure, NetworkFailure or
         # RegistryAuthenticationError. Caught as OperationFailure only,
-        # those were a traceback. The install reports its own failures
-        # and marks them, so only what nothing reported is printed here.
+        # those were a traceback.
+        #
+        # What fails once the build or the install is under way is
+        # reported by the service and marked. What reaches here
+        # unreported is a refusal, of the build's input or of the install
+        # step -- a container entry replaced after the build checked the
+        # name, the staging directory replaced before the final rename --
+        # and is printed as one, as `install` prints it.
         if not getattr(exc, "reported", False):
-            log_error(str(exc))
+            crit_error(str(exc))
         sys.exit(1)
     except KeyboardInterrupt as exc:
         if not _interrupt_reported(exc):

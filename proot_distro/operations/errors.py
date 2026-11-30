@@ -48,8 +48,9 @@ class ImageNotFoundFailure(NotFoundFailure):
 class BuildNetworkFailure(OperationFailure, NetworkFailure):
     """A build step could not reach a remote service.
 
-    Both bases on purpose: the command adapter handles every build failure
-    as an ``OperationFailure``, while API callers need the network kind.
+    Both bases on purpose: it is a failed build, an ``OperationFailure``
+    like every other failure the build raises, while API callers need the
+    network kind.
     """
 
 

@@ -104,7 +104,7 @@ Design notes for the worker channel:
   `kind` that selects the public exception class. Build failures keep the
   kind of the registry or download error that caused them
   (`operations/errors.py: build_failure`); the subclasses are also
-  `OperationFailure`, so the CLI adapter is unchanged.
+  `OperationFailure`, like every other failure a build raises.
   `tests/integration/test_api_error_contract.py` proves, with real workers,
   which typed errors each method raises, and checks that docstrings and
   `API.md` list exactly those. Only `search`/`NetworkError` is left

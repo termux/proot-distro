@@ -38,6 +38,7 @@ from proot_distro.interrupts import finish_cleanup
 from proot_distro.constants import PROGRAM_NAME
 from proot_distro.container_staging import refuse_leftovers
 from proot_distro.paths import container_is_installed
+from proot_distro.progress import clear_bar
 from proot_distro.message import quote_error, quote_path
 from proot_distro.locking import BuildLock
 from proot_distro.arch import get_device_cpu_arch, normalize_arch
@@ -374,15 +375,17 @@ def _run_build(
                 emulator=emulator,
             )
         except (BuildError, OSError) as exc:
-            raise build_failure(
-                exc, f"Build failed: {quote_error(exc)}"
+            raise _reported(
+                build_failure(exc, f"Build failed: {quote_error(exc)}"),
+                context, phase="build", resource=tags[0],
             ) from exc
         engine.api_output_fd = build_output_fd
         try:
             final_stage = engine.run(instructions)
         except (BuildError, OSError) as exc:
-            raise build_failure(
-                exc, f"Build failed: {quote_error(exc)}"
+            raise _reported(
+                build_failure(exc, f"Build failed: {quote_error(exc)}"),
+                context, phase="build", resource=tags[0],
             ) from exc
 
         arch_docker = ARCH_TO_DOCKER.get(target_arch, (target_arch, ""))[0]
@@ -393,10 +396,10 @@ def _run_build(
             try:
                 store_in_cache(tag, target_arch, manifest, image_config)
             except OSError as exc:
-                raise OperationFailure(
+                raise _reported(OperationFailure(
                     f"Cannot write manifest cache for "
                     f"'{quote_path(tag)}': {quote_error(exc)}"
-                ) from exc
+                ), context, phase="build", resource=tag) from exc
 
         primary_tag = tags[0]
         output_results = []
@@ -411,10 +414,10 @@ def _run_build(
                         output, manifest, image_config, primary_tag
                     )
                 except (OSError, RuntimeError) as exc:
-                    raise OperationFailure(
+                    raise _reported(OperationFailure(
                         f"Cannot write '{quote_path(output)}': "
                         f"{quote_error(exc)}"
-                    ) from exc
+                    ), context, phase="build-output", resource=output) from exc
                 output_results.append(output)
             else:
                 try:
@@ -422,9 +425,10 @@ def _run_build(
                         output, manifest, image_config, primary_tag
                     )
                 except (OSError, RuntimeError) as exc:
-                    raise OperationFailure(
+                    raise _reported(OperationFailure(
                         f"Cannot write OCI archive stream: {quote_error(exc)}"
-                    ) from exc
+                    ), context, phase="build-output",
+                        resource=primary_tag) from exc
                 output_results.append(None)
 
         total_size = sum(layer["size"] for layer in final_stage.layers)
@@ -456,9 +460,9 @@ def _run_build(
                 and item.architecture == target_arch
             ), None)
             if image is None:
-                raise OperationFailure(
+                raise _reported(OperationFailure(
                     f"build completed without publishing tag '{tag}'"
-                )
+                ), context, phase="build", resource=tag)
             images.append(image)
         return ImageBuild(
             images=tuple(images),
@@ -479,6 +483,23 @@ def _run_build(
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+def _reported(failure, context, *, phase, resource):
+    """Say *failure* as an error event and return it marked `reported`.
+
+    For what fails once the build is under way, which every service says
+    itself: the command then prints a failure nobody reported as the
+    refusal it is. It used to print every failure that reached it as a
+    failed build ("[!] ..."), the --install-as step's refusals among them
+    -- a container entry replaced after the build checked the name, a
+    staging directory replaced before the final rename -- which `install`
+    prints as "Error: ...".
+    """
+    clear_bar()
+    context.error(str(failure), phase=phase, resource=resource)
+    failure.reported = True
+    return failure
+
 
 def _discard_build_tmp(engine, tmp_root, tmp_root_fd, *, interrupted):
     """Close the engine and remove the scratch root, interrupted or not.

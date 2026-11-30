@@ -13,6 +13,8 @@
 import errno
 import hashlib
 import os
+import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +38,7 @@ from proot_distro.operations import build as build_service
 from proot_distro.operations import cache as cache_service
 from proot_distro.operations import containers as containers_service
 from proot_distro.operations import images as images_service
+from proot_distro.operations import install as install_service
 from proot_distro.operations.context import OperationContext
 
 FINISHED_WITH_ERRORS = (
@@ -300,6 +303,120 @@ def test_build_install_as_an_unusable_entry_is_refused_as_an_error(
                  **_build_args(tmp_path, install_as="planted"))
     assert "Error: the storage of container 'planted' is not usable" in err
     assert "[!]" not in err
+
+
+# --- build: its failures are "[!] ...", the install step's refusals not ----
+
+def _before_the_install_step(monkeypatch, change):
+    """Run *change(name)* once the image is built, before it is installed."""
+    real_install = build_service.install_container
+
+    def install(image_ref, *, name, **kwargs):
+        change(name)
+        return real_install(image_ref, name=name, **kwargs)
+
+    monkeypatch.setattr(build_service, "install_container", install)
+
+
+def test_build_install_as_an_entry_replaced_after_the_check_is_an_error(
+        tmp_path, capsys, monkeypatch):
+    """Regression: the install step's refusal was printed as a failed
+    build ("[!]").
+
+    The build checks the --install-as name before it starts. The entry
+    is replaced by a link to a host directory before the install step,
+    which refuses to follow it, as `install` does.
+    """
+    _before_the_install_step(monkeypatch, lambda name: os.symlink(
+        str(tmp_path), os.path.join(CONTAINERS_DIR, name),
+    ))
+    err = _exits(command_build, capsys,
+                 **_build_args(tmp_path, install_as="raced"))
+    assert "Error: the storage of container 'raced' is not usable" in err
+    assert err.count("is not usable") == 1
+    assert "[!]" not in err
+
+
+def test_build_install_as_with_its_staging_replaced_is_an_error(
+        tmp_path, capsys, monkeypatch):
+    """Regression: printed as a failed build ("[!]").
+
+    The directory the container is built in is replaced before the
+    final rename, which the install step refuses, as `install` does.
+    """
+    real_setup = install_service.setup_fake_sysdata
+    moved = []
+
+    def replace_the_staging(rootfs_path, *args, **kwargs):
+        result = real_setup(rootfs_path, *args, **kwargs)
+        staging = os.path.dirname(rootfs_path)
+        os.rename(staging, staging + ".moved")
+        moved.append(staging + ".moved")
+        os.mkdir(staging)
+        return result
+
+    monkeypatch.setattr(install_service, "setup_fake_sysdata",
+                        replace_the_staging)
+    try:
+        err = _exits(command_build, capsys,
+                     **_build_args(tmp_path, install_as="raced"))
+    finally:
+        for path in moved:
+            shutil.rmtree(path)
+    assert moved, "the staging directory was never replaced"
+    _refused(err, (
+        "the directory container 'raced' was being built in was "
+        "replaced; nothing was installed."
+    ))
+
+
+def _breaking_copy(tmp_path):
+    args = _build_args(tmp_path)
+    Path(args["path"], "Dockerfile").write_text(
+        "FROM scratch\nCOPY missing /missing\n"
+    )
+    return args
+
+
+def test_a_failed_build_is_reported_by_the_service(tmp_path):
+    """Regression: the service left its failures to the command.
+
+    Which printed every failure that reached it as a failed build, the
+    install step's refusals with them. The service now says what fails
+    once the build is under way itself, and marks it.
+    """
+    events = []
+    context = OperationContext(
+        emit=lambda kind, message, _phase, _resource: events.append(
+            (kind, message)
+        ),
+    )
+    with pytest.raises(OperationFailure) as exc:
+        build_service.build_image(
+            _breaking_copy(tmp_path)["path"], tags=["wording:1"],
+            context=context,
+        )
+    assert str(exc.value).startswith("Build failed: ")
+    assert getattr(exc.value, "reported", False)
+    assert ("error", str(exc.value)) in events
+
+
+def test_a_failed_build_is_said_once_as_before(tmp_path, capsys):
+    err = _exits(command_build, capsys, **_breaking_copy(tmp_path))
+    assert "[!] Build failed: " in err
+    assert err.count("Build failed") == 1
+    assert "Error:" not in err
+
+
+def test_an_output_that_cannot_be_written_is_said_once_as_before(
+        tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(build_service, "write_oci_archive", _denied)
+    out = tmp_path / "image.oci.tar"
+    err = _exits(command_build, capsys,
+                 **_build_args(tmp_path, outputs=[str(out)]))
+    assert f"[!] Cannot write '{out}': Permission denied" in err
+    assert err.count("Cannot write") == 1
+    assert "Error:" not in err
 
 
 # --- what fails during the work is "[!] ..." -------------------------------
