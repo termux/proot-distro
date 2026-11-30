@@ -92,8 +92,9 @@ def command_build(args) -> None:
         if not getattr(exc, "reported", False):
             log_error(str(exc))
         sys.exit(1)
-    except KeyboardInterrupt:
-        log_error("Aborted by user.")
+    except KeyboardInterrupt as exc:
+        if not _interrupt_reported(exc):
+            log_error("Aborted by user.")
         sys.exit(1)
     finally:
         if (dockerfile_file is not None
@@ -117,6 +118,28 @@ def command_build(args) -> None:
         msg(f"{C['CYAN']}Install with: "
             f"{C['GREEN']}{PROGRAM_NAME} install {tags[0]}{C['RST']}")
         msg()
+
+
+def _interrupt_reported(exc: BaseException) -> bool:
+    """Whether the user was already told *exc* aborted the command.
+
+    The build itself says nothing when it is interrupted; this command
+    does. The install step of --install-as says "Aborted by user." as
+    `install` does, and marks the interrupt `reported`. A second Ctrl-C
+    that stops the removal of the unfinished container after it is a new
+    KeyboardInterrupt, raised while the first was being handled, so the
+    one that was said is looked for along that chain. Only an interrupt
+    counts: a Ctrl-C during the cleanup after a *failure* the install
+    reported is still news.
+    """
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if (isinstance(exc, KeyboardInterrupt)
+                and getattr(exc, "reported", False)):
+            return True
+        exc = exc.__context__
+    return False
 
 
 def _print_build_summary(tags, layer_count, size_bytes) -> None:

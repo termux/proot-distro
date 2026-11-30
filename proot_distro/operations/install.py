@@ -465,12 +465,16 @@ def _run_install(
         staging.commit(install_name, replace)
         installed = True
 
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         interrupted = True
         clear_bar()
         context.error(
             "Aborted by user.", phase="install", resource=install_name
         )
+        # Said, so marked: `build --install-as` runs this inside a build,
+        # whose command prints "Aborted by user." for every interrupt that
+        # reaches it -- and printed it a second time for this one.
+        exc.reported = True
         raise
     except (AlreadyExistsFailure, OperationFailure):
         # The final rename refused (Staging.commit): a message whole, for
