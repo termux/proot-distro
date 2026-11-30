@@ -13,7 +13,14 @@ import pytest
 from proot_distro.arch import get_device_cpu_arch
 from proot_distro.commands.build import command_build
 from proot_distro.helpers.docker.cache import load_manifest_cache
-from proot_distro.paths import container_manifest, container_rootfs
+from proot_distro.operation_errors import (
+    BusyFailure, IntegrityFailure, NetworkFailure, NotFoundFailure,
+    RegistryAuthenticationError,
+)
+from proot_distro.operations import install as install_service
+from proot_distro.paths import (
+    container_manifest, container_rootfs, installed_container_names,
+)
 
 
 def _make_context(tmp_path):
@@ -269,3 +276,59 @@ def test_build_reads_a_dockerfile_at_the_cap(tmp_path, monkeypatch):
     ctx.mkdir()
     (ctx / "Dockerfile").write_text(text)
     command_build(_build_args(ctx, tags=["capdf:1"]))
+
+
+def test_build_reports_a_failed_install_as_step_once(tmp_path, capsys):
+    """Regression: an --install-as failure not an OperationFailure was a
+    traceback.
+
+    The build CLI caught OperationFailure only, while the install step
+    passes on whatever install_container() raises. An image with no
+    filesystem layer -- `FROM scratch` and a CMD -- builds, and its
+    install is refused with a plain RuntimeError.
+    """
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text('FROM scratch\nCMD ["/bin/sh"]\n')
+    with pytest.raises(SystemExit) as exc:
+        command_build(_build_args(ctx, tags=["nolayers:1"],
+                                  install_as="nolayers"))
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    reason = "Manifest for 'nolayers:1' contains no filesystem layers."
+    assert f"Failed to install: {reason}" in err
+    assert err.count(reason) == 1
+    assert installed_container_names() == []
+    # The image was built; only its install failed.
+    manifest, _repo, _config = load_manifest_cache(
+        "nolayers:1", get_device_cpu_arch()
+    )
+    assert manifest is not None
+
+
+@pytest.mark.parametrize("failure", [
+    IntegrityFailure, NetworkFailure, RegistryAuthenticationError,
+    NotFoundFailure, BusyFailure,
+])
+def test_build_reports_each_kind_of_install_as_failure_once(
+        tmp_path, capsys, monkeypatch, failure):
+    """Regression: the first three were a traceback, the last two said
+    twice.
+
+    What the pull of the built image can end in once its cached layers
+    are gone and the registry is asked for them. The install reports its
+    failure itself ("Failed to install: ..."), and the build CLI must
+    print only what nothing reported.
+    """
+    def pull(image_ref, *_args, **_kwargs):
+        raise failure(f"pull of '{image_ref}' failed")
+
+    monkeypatch.setattr(install_service, "pull_image", pull)
+    ctx = _make_context(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        command_build(_build_args(ctx, install_as="box"))
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Failed to install: pull of 'myimg:1' failed" in err
+    assert err.count("pull of 'myimg:1' failed") == 1
+    assert installed_container_names() == []

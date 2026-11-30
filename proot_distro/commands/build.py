@@ -31,7 +31,6 @@ from proot_distro.operation_errors import (
     AlreadyExistsFailure,
     BusyFailure,
     NotFoundFailure,
-    OperationFailure,
 )
 from proot_distro.operations.build import (
     _derive_tag_from_path,
@@ -78,9 +77,18 @@ def command_build(args) -> None:
         )
     except (AlreadyExistsFailure, BusyFailure, BuildValidationFailure,
             NotFoundFailure) as exc:
-        crit_error(str(exc))
+        if not getattr(exc, "reported", False):
+            crit_error(str(exc))
         sys.exit(1)
-    except OperationFailure as exc:
+    except RuntimeError as exc:
+        # Every build failure is an OperationFailure, but --install-as
+        # passes on whatever install_container() raises: an image with
+        # no filesystem layer is refused with a plain RuntimeError, and
+        # one whose cached layers went missing after the build is pulled
+        # again, which can end in IntegrityFailure, NetworkFailure or
+        # RegistryAuthenticationError. Caught as OperationFailure only,
+        # those were a traceback. The install reports its own failures
+        # and marks them, so only what nothing reported is printed here.
         if not getattr(exc, "reported", False):
             log_error(str(exc))
         sys.exit(1)

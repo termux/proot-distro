@@ -491,11 +491,18 @@ def _run_install(
             "distribution image.",
             phase="install", resource=install_name,
         )
+        # Marked reported, whatever its kind: a caller that prints what
+        # it catches must not say it again. `build --install-as` hands
+        # it to the build CLI, which caught OperationFailure only, so an
+        # IntegrityFailure, NetworkFailure, RegistryAuthenticationError
+        # or plain RuntimeError from here went through as a traceback.
         if isinstance(exc, RuntimeError):
+            exc.reported = True
             raise
         if isinstance(exc, (EOFError, tarfile.TarError)):
-            raise IntegrityFailure(str(exc)) from exc
-        failure = OperationFailure(str(exc))
+            failure = IntegrityFailure(str(exc))
+        else:
+            failure = OperationFailure(str(exc))
         failure.reported = True
         raise failure from exc
     finally:
