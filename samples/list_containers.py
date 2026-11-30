@@ -30,13 +30,18 @@ Applications should read fields from these records instead of parsing output
 from the ``proot-distro`` command-line utility.
 """
 
-from pathlib import Path
+import os
 import sys
 
-# When this file is run from a source checkout, import the package from that
-# checkout. This block is unnecessary when proot-distro is already installed.
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# Run from a source checkout, a sample imports the package beside it, so it
+# exercises that checkout rather than an installed copy. A sample copied
+# anywhere else adds nothing to the import path: the folder above it could
+# hold any module (a json.py, say) that would then shadow Python's own.
+_CHECKOUT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if __package__ in (None, "") and os.path.isfile(
+    os.path.join(_CHECKOUT, "proot_distro", "api", "__init__.py")
+):
+    sys.path.insert(0, _CHECKOUT)
 
 from proot_distro.api import ProotDistro, ProotDistroError
 
