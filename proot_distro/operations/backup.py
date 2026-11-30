@@ -48,6 +48,7 @@
 # to enter, so a chmod-000 subtree is now reachable at all: os.walk() gave
 # up on one silently and left its contents out of the backup.
 
+import contextlib
 import os
 import stat
 import tarfile
@@ -549,17 +550,30 @@ def backup_container(
             ) from exc
         try:
             if output_path:
-                with atomic_replace(
-                    output_path, suffix=".pd-backup"
-                ) as output_fd:
-                    with open(output_fd, "wb", closefd=False) as archive_file:
+                # Every step of writing the file is under this net, not
+                # only the archiving _run_backup() does: making the
+                # temporary (EACCES, EROFS, a directory that is not there
+                # -- not made, create_dirs=False) and renaming it into
+                # place fail here, and each is the archive not written.
+                # They went uncaught, so an output path that could not be
+                # created ended in a traceback.
+                try:
+                    with atomic_replace(
+                        output_path, suffix=".pd-backup", create_dirs=False,
+                    ) as output_fd:
                         _run_backup(
                             container_fd, rootfs_fd, container_name,
                             rootfs_dir, manifest_path, output_path,
-                            compression_mode, context, archive_file,
+                            compression_mode, context, output_fd,
                             stream_output=False,
                         )
-                size_bytes = os.path.getsize(output_path)
+                        # Off the descriptor: the name, once renamed, is
+                        # anyone's to replace before a stat of it.
+                        size_bytes = os.fstat(output_fd).st_size
+                except OSError as exc:
+                    raise _archive_failure(
+                        exc, container_name, context
+                    ) from exc
             else:
                 _run_backup(
                     container_fd, rootfs_fd, container_name, rootfs_dir,
@@ -571,6 +585,12 @@ def backup_container(
             os.close(rootfs_fd)
             os.close(container_fd)
 
+    # Only now: a file is finished once it is renamed into place.
+    context.info(
+        "Finished backing up.",
+        phase="archive", resource=container_name,
+    )
+
     compression_name = {
         "": "none", "gz": "gzip", "bz2": "bzip2",
         "xz": "xz", "zst": "zstd",
@@ -580,10 +600,46 @@ def backup_container(
     )
 
 
+def _archive_failure(exc, container_name, context) -> OperationFailure:
+    """Report *exc* as the archive not written; return the failure to raise.
+
+    Reported through *context* -- one error line for the CLI, an event
+    for the API -- and marked so: the CLI adapter prints only a failure
+    nothing reported.
+    """
+    clear_bar()
+    message = f"Failed to create backup archive: {quote_error(exc)}"
+    context.error(message, phase="archive", resource=container_name)
+    failure = OperationFailure(message)
+    failure.reported = True
+    return failure
+
+
+def _open_sink(output, stream_output):
+    """Return the context manager producing the file the archive goes to.
+
+    A stream is the caller's: used as it is, and left open. Otherwise
+    *output* is the descriptor of backup_container()'s temporary, and the
+    buffered file wrapped around it is this function's caller's to close
+    inside its failure net. That close writes whatever is still buffered
+    -- the end of the archive -- so a disk filling up on those last bytes
+    fails as the archive it is, before "Finished backing up." rather
+    than as a traceback after it.
+    """
+    if stream_output:
+        return contextlib.nullcontext(output)
+    return open(output, "wb", closefd=False)
+
+
 def _run_backup(
     container_fd, rootfs_fd, container_name, rootfs_dir, manifest_path,
-    output_path, compression, context, output_file, *, stream_output,
+    output_path, compression, context, output, *, stream_output,
 ):
+    """Write the archive of the container to *output*.
+
+    *output* is a binary stream when *stream_output* is true, and the
+    descriptor of the file being written otherwise (see _open_sink).
+    """
     context.info(
         f"Backing up '{container_name}'...",
         phase="archive", resource=container_name,
@@ -674,7 +730,7 @@ def _run_backup(
             )
         _draw_bar()
 
-    def _open_archive():
+    def _open_archive(sink):
         """Return the context manager producing the TarFile to write."""
         if compression == 'zst':
             # Not tarfile's own zstd mode: `w|zst` refuses a compression
@@ -682,17 +738,18 @@ def _run_backup(
             # default while `-o file.tar.zst` could pick one. See
             # proot_distro.compress.
             return open_tar_writer(
-                None, output_file,
+                None, sink,
             )
         tar_mode = (
             f"w|{compression}" if stream_output else f"w:{compression}"
         )
         return tarfile.open(
-            fileobj=output_file, mode=tar_mode,
+            fileobj=sink, mode=tar_mode,
         )
 
     try:
-        with _open_archive() as tf:
+        with _open_sink(output, stream_output) as sink, \
+                _open_archive(sink) as tf:
             def _archive(dir_fd, name, arc, path, st) -> None:
                 _add_path(tf, dir_fd, name, arc, path, st, rootfs_dir,
                           rootfs_fd, on_read=_on_read)
@@ -702,10 +759,6 @@ def _run_backup(
                         manifest_path, _archive)
 
         clear_bar()
-        context.info(
-            "Finished backing up.",
-            phase="archive", resource=container_name,
-        )
 
     except KeyboardInterrupt:
         clear_bar()
@@ -714,12 +767,7 @@ def _run_backup(
         )
         raise
     except (OSError, tarfile.TarError) as exc:
-        clear_bar()
-        message = f"Failed to create backup archive: {quote_error(exc)}"
-        context.error(message, phase="archive", resource=container_name)
-        failure = OperationFailure(message)
-        failure.reported = True
-        raise failure from exc
+        raise _archive_failure(exc, container_name, context) from exc
 
 
 __all__ = ("backup_container",)

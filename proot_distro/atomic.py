@@ -23,7 +23,8 @@
 # layer / manifest writer in the codebase. Centralising it gives us a
 # single place to:
 #
-#   - resolve the destination directory and create it if missing,
+#   - resolve the destination directory and create it if missing
+#     (unless the caller says the directory is the user's to have made),
 #   - mint a process-unique tmp filename so concurrent writers cannot
 #     race on a shared <dest>.tmp,
 #   - guarantee the tmp file is removed when the with-block exits
@@ -91,7 +92,8 @@ def _state_location(path: str):
 
 
 @contextlib.contextmanager
-def atomic_replace(path: str, *, suffix: str = ".tmp"):
+def atomic_replace(path: str, *, suffix: str = ".tmp",
+                   create_dirs: bool = True):
     """Yield an open fd on a tmp next to *path*; rename it on success.
 
     The caller writes through the descriptor — with os.write(), or by
@@ -113,14 +115,20 @@ def atomic_replace(path: str, *, suffix: str = ".tmp"):
     O_NOFOLLOW walk from that root rather than by name, and a component
     that is not a plain directory raises ENOTDIR instead of being
     followed — see the note at the top of this module.
+
+    A missing destination directory is made, unless *create_dirs* is
+    false: then it raises FileNotFoundError like any other path that is
+    not there. That is for a file the user named (`backup -o`), whose
+    directory is the user's to have made: a mistyped one is reported, as
+    tar and `docker save -o` report it, instead of being created.
     """
     root, parts = _state_location(path)
     if root is None:
-        yield from _replace_by_name(path, suffix)
+        yield from _replace_by_name(path, suffix, create_dirs)
         return
 
     dir_fd = statedir.open_state_dir(
-        os.path.join(root, *parts[:-1]), create=True,
+        os.path.join(root, *parts[:-1]), create=create_dirs,
     )
     try:
         yield from _replace_at(dir_fd, parts[-1], suffix)
@@ -262,10 +270,11 @@ def _publish_at(dir_fd: int, tmp_name: str, name: str, written) -> None:
     os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
 
-def _replace_by_name(path: str, suffix: str):
+def _replace_by_name(path: str, suffix: str, create_dirs: bool = True):
     """atomic_replace's body for a path the user chose, not the program."""
     dest_dir = os.path.dirname(path) or "."
-    os.makedirs(dest_dir, exist_ok=True)
+    if create_dirs:
+        os.makedirs(dest_dir, exist_ok=True)
     fd = None
     tmp = None
     try:

@@ -32,6 +32,30 @@ def test_creates_missing_dest_dir(tmp_path):
     assert dest.read_bytes() == b"\x00\x01"
 
 
+def test_a_missing_dest_dir_is_refused_when_asked(tmp_path):
+    """Regression: `backup -o missing/dir/x.tar` made missing/dir.
+
+    A file the user names lives in a directory the user made; a mistyped
+    one is reported, as tar and `docker save -o` report it.
+    """
+    dest = tmp_path / "missing" / "dir" / "out.bin"
+    with pytest.raises(FileNotFoundError):
+        with atomic_replace(str(dest), create_dirs=False) as fd:
+            os.write(fd, b"never")
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_missing_state_dir_is_refused_when_asked():
+    # The other branch: a destination inside the state tree is reached by
+    # the O_NOFOLLOW walk, which makes nothing either when asked not to.
+    missing = os.path.join(RUNTIME_DIR, "no-such-dir")
+    with pytest.raises(FileNotFoundError):
+        with atomic_replace(os.path.join(missing, "out.bin"),
+                            create_dirs=False) as fd:
+            os.write(fd, b"never")
+    assert not os.path.lexists(missing)
+
+
 def test_raw_descriptor_is_writable_and_readable(tmp_path):
     dest = tmp_path / "out.bin"
     with atomic_replace(str(dest)) as fd:
