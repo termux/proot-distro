@@ -35,6 +35,7 @@ from proot_distro.build_scratch import (
     make_scratch_root, reclaim_scratch_roots,
 )
 from proot_distro.interrupts import finish_cleanup
+from proot_distro.constants import PROGRAM_NAME
 from proot_distro.container_staging import refuse_leftovers
 from proot_distro.paths import container_is_installed
 from proot_distro.message import quote_error, quote_path
@@ -195,7 +196,10 @@ def build_image(
     try:
         raw = _read_dockerfile(dockerfile, dockerfile_file, limit=limit)
     except OSError as exc:
-        raise OperationFailure(
+        # Refused before the build starts, like a Dockerfile too large to
+        # read: as a plain OperationFailure the command printed it as a
+        # failed build ("[!] ...") instead of as the refusal it is.
+        raise BuildValidationFailure(
             f"cannot read Dockerfile: {quote_error(exc)}"
         ) from exc
     if raw is None:
@@ -236,10 +240,19 @@ def build_image(
                 f"--install-as value '{quote_path(install_as)}' is not "
                 f"valid. {NAME_RULE_HINT}"
             )
-        if container_is_installed(install_as, raise_errors=True):
+        try:
+            taken = container_is_installed(install_as, raise_errors=True)
+        except OperationFailure as exc:
+            # The name's entry is not a directory this program made: a
+            # refusal of the option, printed as one, not as a failed
+            # build.
+            raise BuildValidationFailure(str(exc)) from exc
+        if taken:
+            shown = quote_path(install_as)
             raise AlreadyExistsFailure(
-                f"container '{quote_path(install_as)}' defined by "
-                f"--install-as already exists."
+                f"container '{shown}' defined by --install-as already "
+                f"exists. Use '{PROGRAM_NAME} remove {shown}' first or "
+                f"'{PROGRAM_NAME} reset {shown}' to rebuild."
             )
         # Leftovers under the name would stop the install at the end,
         # after the whole build: refused now, with the same message.

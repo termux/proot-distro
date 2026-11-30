@@ -184,9 +184,18 @@ def _delete_images(targets, context):
             phase="remove-image", resource=_resource(targets[0]),
         )
     if failed:
-        raise OperationFailure(
+        # Reported here and marked: the removal ran, so this is not a
+        # refusal, which is how the command prints a failure nothing
+        # reported ("Error: ...").
+        message = (
             "Finished with errors. Some files probably were not deleted."
         )
+        context.error(
+            message, phase="remove-image", resource=_resource(targets[0]),
+        )
+        failure = OperationFailure(message)
+        failure.reported = True
+        raise failure
     context.info(
         f"Reclaimed {fmt_size(reclaimed)} of disk space.",
         phase="remove-image", resource=_resource(targets[0]),

@@ -22,7 +22,7 @@
 
 import sys
 
-from proot_distro.message import crit_error, log_error
+from proot_distro.message import crit_error
 from proot_distro.operation_errors import (
     AlreadyExistsFailure,
     BusyFailure,
@@ -65,8 +65,12 @@ def command_backup(args) -> None:
         crit_error(str(exc))
         sys.exit(1)
     except OperationFailure as exc:
+        # A failed archive the service reports itself and marks. What
+        # reaches here unreported is a refusal -- an empty output path, a
+        # container name that is not valid, a container whose storage is
+        # not usable -- printed as one.
         if not getattr(exc, "reported", False):
-            log_error(str(exc))
+            crit_error(str(exc))
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(1)

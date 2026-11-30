@@ -1,0 +1,281 @@
+# The commands refuse in the words, and in the form, they always have.
+#
+# A refusal of the request -- a path that escapes the container, an
+# archive path that is a directory, an empty output path, a cache that
+# cannot be read -- is printed as "Error: ...", and what went wrong partway
+# through the work as "[!] ...". The services raise both as
+# OperationFailure, and the command adapters of copy, sync, restore, backup
+# and `remove --image` printed every failure the service had not reported
+# as "[!]", while `clear-cache` printed its "Finished with errors" as
+# "Error:". `push` and `build --install-as` lost the hint that names the
+# next command, and `remove` and `rename` the full stop of their messages.
+
+import errno
+import hashlib
+import os
+from types import SimpleNamespace
+
+import pytest
+
+import _builders as builders
+from proot_distro.arch import get_device_cpu_arch
+from proot_distro.commands.backup import command_backup
+from proot_distro.commands.build import command_build
+from proot_distro.commands.clear_cache import command_clear_cache
+from proot_distro.commands.copy import command_copy
+from proot_distro.commands.push import command_push
+from proot_distro.commands.remove import command_remove
+from proot_distro.commands.rename import command_rename
+from proot_distro.commands.restore import command_restore
+from proot_distro.commands.sync import command_sync
+from proot_distro.constants import CONTAINERS_DIR, PROGRAM_NAME
+from proot_distro.helpers.docker import cache
+from proot_distro.helpers.docker.media import OCI_LAYER_MEDIA, canonical_json
+from proot_distro.operations import build as build_service
+from proot_distro.operations import cache as cache_service
+from proot_distro.operations import containers as containers_service
+from proot_distro.operations import images as images_service
+
+FINISHED_WITH_ERRORS = (
+    "Finished with errors. Some files probably were not deleted."
+)
+
+
+def _exits(command, capsys, **args):
+    """Run *command*, which must exit 1, and return what it printed."""
+    with pytest.raises(SystemExit) as exc:
+        command(SimpleNamespace(**args))
+    assert exc.value.code == 1
+    return capsys.readouterr().err
+
+
+def _refused(err, text):
+    """*text* was printed once, as a refusal."""
+    assert f"Error: {text}" in err
+    assert err.count(text) == 1
+    assert "[!]" not in err
+
+
+def _seed_image(ref):
+    """Cache one image with a single layer."""
+    digest, size, _diff = builders.seed_cached_layer(
+        [{"name": "etc/x", "type": "file", "data": b"payload"}]
+    )
+    config = {"architecture": "amd64", "os": "linux", "config": {}}
+    config_bytes = canonical_json(config)
+    manifest = {
+        "schemaVersion": 2,
+        "config": {
+            "digest": "sha256:" + hashlib.sha256(config_bytes).hexdigest(),
+            "size": len(config_bytes),
+        },
+        "layers": [{"digest": digest, "size": size,
+                    "mediaType": OCI_LAYER_MEDIA}],
+    }
+    cache.save_manifest_cache(ref, "x86_64", manifest, ref.split(":")[0],
+                              config)
+
+
+def _build_args(tmp_path, **over):
+    ctx = tmp_path / "ctx"
+    ctx.mkdir(exist_ok=True)
+    (ctx / "data").write_text("data")
+    (ctx / "Dockerfile").write_text("FROM scratch\nCOPY data /data\n")
+    args = dict(
+        path=str(ctx), dockerfile=None, tags=["wording:1"], build_args=[],
+        override_arch=None, target_stage=None, emulator=None, outputs=[],
+        install_as=None, no_cache=False, verbose=False, quiet=True,
+    )
+    args.update(over)
+    return args
+
+
+def _denied(*_args, **_kwargs):
+    raise PermissionError(errno.EACCES, "Permission denied")
+
+
+# --- hints and full stops --------------------------------------------------
+
+def test_push_of_an_image_not_in_the_cache_says_to_build_it(capsys):
+    """Regression: the hint naming `build -t` was lost."""
+    err = _exits(command_push, capsys, image_ref="wording/uncached:1",
+                 override_arch=None, quiet=False, allow_insecure=False,
+                 verbose=False)
+    _refused(err, (
+        f"No image found in local cache for 'wording/uncached:1' "
+        f"({get_device_cpu_arch()}). Build it first with: "
+        f"{PROGRAM_NAME} build -t wording/uncached:1"
+    ))
+
+
+def test_build_install_as_a_taken_name_says_how_to_free_it(
+        tmp_path, capsys):
+    """Regression: the hint naming `remove` and `reset` was lost."""
+    builders.make_container("taken")
+    err = _exits(command_build, capsys,
+                 **_build_args(tmp_path, install_as="taken"))
+    _refused(err, (
+        f"container 'taken' defined by --install-as already exists. Use "
+        f"'{PROGRAM_NAME} remove taken' first or '{PROGRAM_NAME} reset "
+        f"taken' to rebuild."
+    ))
+
+
+def test_remove_of_a_container_not_installed_ends_its_sentence(capsys):
+    """Regression: the message lost its full stop."""
+    err = _exits(command_remove, capsys, target="ghost", verbose=False)
+    _refused(err, "container 'ghost' is not installed.\n")
+
+
+def test_rename_refusals_end_their_sentences(capsys):
+    """Regression: both messages lost their full stop."""
+    builders.make_container("first")
+    builders.make_container("second")
+    err = _exits(command_rename, capsys, orig_name="ghost",
+                 new_name="ghost2")
+    _refused(err, "container 'ghost' is not installed.\n")
+    err = _exits(command_rename, capsys, orig_name="first",
+                 new_name="second")
+    _refused(err, "container 'second' already exists.\n")
+
+
+# --- refusals are "Error: ..." ---------------------------------------------
+
+@pytest.mark.parametrize("source,destination,recursive,text", [
+    ("box:/../outside", "box:/data", False,
+     "destination path escapes the container directory."),
+    ("box:/data/a", "box:/data/a", False,
+     "'box:/data/a' and 'box:/data/a' are the same file."),
+    ("box:/data", "box:/data/inner", True,
+     "cannot copy 'box:/data' into itself: 'box:/data/inner' is inside it."),
+])
+def test_copy_refusals_are_errors(capsys, source, destination, recursive,
+                                  text):
+    """Regression: a refused path was printed as a failed copy ("[!]")."""
+    builders.make_container("box", files={"data/a": b"a"})
+    err = _exits(command_copy, capsys, source=source,
+                 destination=destination, recursive=recursive, move=False,
+                 verbose=False)
+    _refused(err, text)
+
+
+@pytest.mark.parametrize("source,destination,delete,text", [
+    ("box:/../outside", "box:/data", False,
+     "destination path escapes the container directory."),
+    ("box:/data/inner", "box:/data", True,
+     "cannot sync 'box:/data/inner' into 'box:/data' with '--delete': the "
+     "source is inside the destination and would be deleted as an "
+     "orphan."),
+])
+def test_sync_refusals_are_errors(capsys, source, destination, delete, text):
+    """Regression: a refused path was printed as a failed sync ("[!]")."""
+    builders.make_container("box", files={"data/inner/a": b"a"})
+    err = _exits(command_sync, capsys, source=source,
+                 destination=destination, checksum=False, delete=delete,
+                 verbose=False)
+    _refused(err, text)
+
+
+def test_restore_of_a_directory_is_refused_as_an_error(tmp_path, capsys):
+    """Regression: printed as a failed restore ("[!]")."""
+    err = _exits(command_restore, capsys, archive=str(tmp_path))
+    _refused(err, f"path '{tmp_path}' is a directory.")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+def test_restore_of_an_unreadable_file_is_refused_as_an_error(
+        tmp_path, capsys):
+    """Regression: printed as a failed restore ("[!]")."""
+    archive = tmp_path / "box.tar.gz"
+    archive.write_bytes(b"x")
+    archive.chmod(0)
+    try:
+        err = _exits(command_restore, capsys, archive=str(archive))
+    finally:
+        archive.chmod(0o600)
+    _refused(err, f"file '{archive}' is not readable.")
+
+
+@pytest.mark.parametrize("name,output,text", [
+    ("box", "", "output file path cannot be empty."),
+    ("bad name", "out.tar", "container name 'bad name' is not valid."),
+])
+def test_backup_refusals_are_errors(tmp_path, capsys, name, output, text):
+    """Regression: printed as a failed backup ("[!]")."""
+    builders.make_container("box")
+    err = _exits(command_backup, capsys, container_name=name,
+                 output=str(tmp_path / output) if output else output,
+                 compression=None, verbose=False)
+    _refused(err, text)
+
+
+def test_remove_image_with_an_unreadable_cache_is_refused_as_an_error(
+        capsys, monkeypatch):
+    """Regression: printed as a failed removal ("[!]")."""
+    _seed_image("victim:latest")
+    monkeypatch.setattr(images_service, "open_manifest_cache_dir", _denied)
+    err = _exits(command_remove, capsys, target="victim:latest", image=True,
+                 override_arch=None, verbose=False)
+    _refused(err, "cannot read the manifest cache: Permission denied")
+
+
+def test_build_with_an_unreadable_dockerfile_is_refused_as_an_error(
+        tmp_path, capsys, monkeypatch):
+    """Regression: printed as a failed build ("[!]")."""
+    monkeypatch.setattr(build_service, "_read_dockerfile", _denied)
+    err = _exits(command_build, capsys, **_build_args(tmp_path))
+    _refused(err, "cannot read Dockerfile: Permission denied")
+
+
+def test_build_install_as_an_unusable_entry_is_refused_as_an_error(
+        tmp_path, capsys):
+    """Regression: printed as a failed build ("[!]").
+
+    The entry under the name is a link to a host directory, which the
+    walk to it refuses to follow.
+    """
+    os.symlink(str(tmp_path), os.path.join(CONTAINERS_DIR, "planted"))
+    err = _exits(command_build, capsys,
+                 **_build_args(tmp_path, install_as="planted"))
+    assert "Error: the storage of container 'planted' is not usable" in err
+    assert "[!]" not in err
+
+
+# --- what fails during the work is "[!] ..." -------------------------------
+
+def _failed_partway(err):
+    """The removal ran, and said once that some of it did not go."""
+    assert f"[!] {FINISHED_WITH_ERRORS}" in err
+    assert err.count(FINISHED_WITH_ERRORS) == 1
+    assert "Error:" not in err
+
+
+def test_clear_cache_that_could_not_remove_everything_says_so_as_before(
+        capsys, monkeypatch):
+    """Regression: printed as a refusal ("Error: Finished with errors")."""
+    _seed_image("kept:latest")
+    monkeypatch.setattr(cache_service, "_collect_orphans",
+                        lambda _fd, _keep: ([("gone-already", 1)], 1))
+    err = _exits(command_clear_cache, capsys, verbose=False, orphan=True,
+                 build_cache=False)
+    assert "Cannot remove '" in err
+    _failed_partway(err)
+
+
+def test_remove_image_that_could_not_remove_everything_says_so(
+        capsys, monkeypatch):
+    _seed_image("victim:latest")
+    monkeypatch.setattr(images_service, "_unlink_targets",
+                        lambda *_args: (True, 0))
+    err = _exits(command_remove, capsys, target="victim:latest", image=True,
+                 override_arch=None, verbose=False)
+    _failed_partway(err)
+
+
+def test_remove_container_that_could_not_remove_everything_says_so(
+        capsys, monkeypatch):
+    builders.make_container("box")
+    monkeypatch.setattr(containers_service, "remove_path",
+                        lambda *_args: False)
+    err = _exits(command_remove, capsys, target="box", verbose=False)
+    _failed_partway(err)

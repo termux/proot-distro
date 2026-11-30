@@ -595,9 +595,16 @@ def _remove_orphans(
     )
 
     if failed:
-        raise OperationFailure(
+        # Reported here and marked: the removal ran, so this is not a
+        # refusal, which is how the command prints a failure nothing
+        # reported ("Error: ...").
+        message = (
             "Finished with errors. Some files probably were not deleted."
         )
+        context.error(message, phase="clear-cache", resource=mode)
+        failure = OperationFailure(message)
+        failure.reported = True
+        raise failure
 
 
 __all__ = ("_open_cache_root", "_tree_size", "clear_cache")

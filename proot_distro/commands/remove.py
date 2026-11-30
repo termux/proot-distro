@@ -24,9 +24,7 @@ import sys
 
 from proot_distro.arch import normalize_arch
 from proot_distro.constants import PROGRAM_NAME
-from proot_distro.message import (
-    C, crit_error, log_error, msg, quote_path,
-)
+from proot_distro.message import C, crit_error, msg, quote_path
 from proot_distro.names import require_valid_name
 from proot_distro.operation_errors import (
     BusyFailure, NotFoundFailure, OperationFailure,
@@ -65,7 +63,11 @@ def _remove_container(args) -> None:
         crit_error(str(exc))
         sys.exit(1)
     except OperationFailure as exc:
-        log_error(str(exc))
+        # "Finished with errors" is reported by the service, which marks
+        # it; whatever else reaches here was refused before anything was
+        # removed.
+        if not getattr(exc, "reported", False):
+            crit_error(str(exc))
         sys.exit(1)
 
 
@@ -103,7 +105,11 @@ def _remove_image(args) -> None:
         crit_error(str(exc))
         sys.exit(1)
     except OperationFailure as exc:
-        log_error(str(exc))
+        # "Finished with errors" is reported by the service, which marks
+        # it. A manifest or layer cache that cannot be read is a refusal:
+        # nothing was removed.
+        if not getattr(exc, "reported", False):
+            crit_error(str(exc))
         sys.exit(1)
 
 

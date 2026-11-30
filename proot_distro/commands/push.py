@@ -22,8 +22,9 @@
 
 import sys
 
+from proot_distro.constants import PROGRAM_NAME
 from proot_distro.helpers.download import NETWORK_ERRORS
-from proot_distro.message import C, crit_error, log_error, msg
+from proot_distro.message import C, crit_error, log_error, msg, quote_path
 from proot_distro.operation_errors import BusyFailure
 from proot_distro.operations.context import OperationContext
 from proot_distro.operations.errors import (
@@ -46,8 +47,19 @@ def command_push(args):
                 verbose=bool(getattr(args, "verbose", False))
             ),
         )
-    except (BusyFailure, ImageNotFoundFailure,
-            PushValidationFailure) as exc:
+    except ImageNotFoundFailure as exc:
+        # A push reads the image from the local cache; the hint says how
+        # to put one there under this name. The service's message is the
+        # one `remove --image` shares, so the hint is this command's.
+        clear_bar()
+        crit_error(
+            f"No image found in local cache for "
+            f"'{quote_path(exc.identifier)}' ({exc.architecture}). "
+            f"Build it first with: {PROGRAM_NAME} build -t "
+            f"{quote_path(exc.identifier)}"
+        )
+        sys.exit(1)
+    except (BusyFailure, PushValidationFailure) as exc:
         clear_bar()
         crit_error(str(exc))
         sys.exit(1)

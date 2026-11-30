@@ -22,7 +22,7 @@
 
 import sys
 
-from proot_distro.message import crit_error, log_error
+from proot_distro.message import crit_error
 from proot_distro.operation_errors import (
     BusyFailure,
     NotFoundFailure,
@@ -60,8 +60,13 @@ def command_copy(args) -> None:
         crit_error(str(exc))
         sys.exit(1)
     except OperationFailure as exc:
+        # What fails during the transfer the service reports itself, as
+        # an "[!]" line, and marks. What reaches here unreported is a
+        # refusal of the request -- a path that escapes the container,
+        # two that overlap, a source that cannot be read -- and is
+        # printed as every refusal is, as these were before the service.
         if not getattr(exc, "reported", False):
-            log_error(str(exc))
+            crit_error(str(exc))
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(1)

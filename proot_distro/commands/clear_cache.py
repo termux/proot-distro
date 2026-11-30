@@ -38,7 +38,10 @@ def command_clear_cache(args) -> None:
             context=OperationContext(verbose=getattr(args, "verbose", False)),
         )
     except (BusyFailure, IntegrityFailure, OperationFailure) as exc:
-        crit_error(str(exc))
+        # "Finished with errors" is reported by the service, which marks
+        # it; the rest are refusals made before anything was removed.
+        if not getattr(exc, "reported", False):
+            crit_error(str(exc))
         sys.exit(1)
 
 

@@ -22,7 +22,7 @@
 
 import sys
 
-from proot_distro.message import crit_error, log_error
+from proot_distro.message import crit_error
 from proot_distro.operation_errors import (
     BusyFailure,
     NotFoundFailure,
@@ -58,8 +58,12 @@ def command_sync(args) -> None:
         crit_error(str(exc))
         sys.exit(1)
     except OperationFailure as exc:
+        # As in `copy`: what fails during the transfer is reported by the
+        # service and marked; what reaches here unreported is a refusal
+        # of the request (a path that escapes the container, a source
+        # inside the destination it would prune), printed as one.
         if not getattr(exc, "reported", False):
-            log_error(str(exc))
+            crit_error(str(exc))
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(1)

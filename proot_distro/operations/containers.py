@@ -79,7 +79,7 @@ def remove_container(
     context = _context(context)
     entry_st = container_entry_lstat(name)
     if entry_st is None:
-        raise NotFoundFailure(f"container '{name}' is not installed")
+        raise NotFoundFailure(f"container '{name}' is not installed.")
 
     lock = ContainerLock(name, exclusive=True, command="remove")
     with operation_lock(lock):
@@ -105,9 +105,16 @@ def remove_container(
                 )
 
         if not remove_path(container_dir(name), on_remove):
-            raise OperationFailure(
+            # Reported here and marked: the removal ran, so this is not a
+            # refusal, which is how the command prints a failure nothing
+            # reported ("Error: ...").
+            message = (
                 "Finished with errors. Some files probably were not deleted."
             )
+            context.error(message, phase="remove", resource=name)
+            failure = OperationFailure(message)
+            failure.reported = True
+            raise failure
 
     context.info(
         "Finished removing the container.",
@@ -127,14 +134,14 @@ def rename_container(
     if old_name == new_name:
         raise OperationFailure("original and new names must differ")
     if not container_is_installed(old_name, raise_errors=True):
-        raise NotFoundFailure(f"container '{old_name}' is not installed")
+        raise NotFoundFailure(f"container '{old_name}' is not installed.")
 
     try:
         os.close(open_container_dir(new_name, raise_errors=True))
     except FileNotFoundError:
         pass
     else:
-        raise AlreadyExistsFailure(f"container '{new_name}' already exists")
+        raise AlreadyExistsFailure(f"container '{new_name}' already exists.")
 
     first, second = (
         (old_name, new_name) if old_name < new_name else (new_name, old_name)

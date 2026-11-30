@@ -153,7 +153,12 @@ Core operations live in `operations/`. These services own
 locking, secure state access, mutations, structured events, and immutable
 internal results. They do not parse CLI namespaces, print failures, or call
 `sys.exit()`. Command modules are presentation adapters; API workers call the
-same services. Container, image, and session inventories plus container and
+same services. A service reports what fails partway through its work itself,
+as an error event, and marks the exception it raises `reported`, so the
+adapter does not print it a second time; an interrupt it has said
+"Aborted by user." for is marked the same way. A failure nobody reported is
+printed by the adapter in the form the command has always used for it: a
+refusal of the request as `Error: ...`. Container, image, and session inventories plus container and
 cached-image removal, rename, cache cleanup, copy, move, synchronization,
 backup, restore, install, reset, build orchestration, registry push, session
 signalling, and descriptor-pinned login/run preparation are migrated.

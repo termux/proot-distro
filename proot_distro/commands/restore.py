@@ -23,7 +23,7 @@
 import sys
 
 from proot_distro.commands.help import HELP_COMMANDS
-from proot_distro.message import crit_error, log_error, msg
+from proot_distro.message import crit_error, msg
 from proot_distro.operation_errors import (
     AlreadyExistsFailure,
     BusyFailure,
@@ -63,8 +63,13 @@ def command_restore(args):
     except (BusyFailure, IntegrityFailure):
         sys.exit(1)
     except OperationFailure as exc:
+        # A failed extraction the service reports itself and marks. What
+        # reaches here unreported is a refusal -- an archive path that is
+        # a directory or cannot be read, a container whose storage is not
+        # usable -- or a final rename that was refused, as `install` and
+        # `reset` print it.
         if not getattr(exc, "reported", False):
-            log_error(str(exc))
+            crit_error(str(exc))
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(1)
