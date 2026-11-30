@@ -511,12 +511,17 @@ def _prepare_with_rootfs(kind, container_name, arguments, options, inspect,
     login_user = options.user
     uid = gid = home = shell = None
     if distro_type == "termux":
-        work_dir = work_dir or TERMUX_HOME
+        # The Termux home is login's default only. `run` starts where the
+        # image says (WorkingDir, else "/"), in a Termux-type container
+        # as in any other, unless --work-dir says otherwise: defaulting
+        # work_dir before _resolve_run() saw it made the image's
+        # WorkingDir unreachable there.
         if kind == "run":
             inner, work_dir = _resolve_run(
                 config, arguments, container_name, work_dir
             )
         else:
+            work_dir = work_dir or TERMUX_HOME
             inner = [f"{TERMUX_PREFIX}/bin/login"]
             if arguments:
                 inner += ["-c", shlex.join(arguments)]
