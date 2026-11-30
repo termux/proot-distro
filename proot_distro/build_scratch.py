@@ -168,28 +168,57 @@ def make_scratch_root():
     anything running as the invoking user -- which is what a RUN step's
     leftovers are. The caller owns the descriptor, which also holds the
     root's lock, and closes it once the root is removed.
+
+    Where neither directory takes one -- a full disk, a temporary
+    directory that is missing or read-only -- NoScratchRoot says what
+    each refused with. It used to be the fallback's own OSError, which
+    the build let through as a traceback.
     """
     try:
-        dir_fd = statedir.open_state_dir(BUILD_TMP, create=True)
-    except OSError:
-        return _make_fallback_root()
+        return _make_runtime_root()
+    except OSError as exc:
+        attempts = [(BUILD_TMP, exc)]
+    parent = None
+    try:
+        parent = tempfile.gettempdir()
+        return _make_fallback_root(parent)
+    except OSError as exc:
+        attempts.append((parent, exc))
+        raise NoScratchRoot(attempts) from exc
+
+
+class NoScratchRoot(OSError):
+    """Neither directory a build makes its scratch root in would take one.
+
+    ``attempts`` holds (directory, OSError) for each, in the order tried.
+    The directory is None where the system's temporary directory could
+    not even be named: tempfile.gettempdir() found none usable. The
+    errno and strerror are the last attempt's.
+    """
+
+    def __init__(self, attempts):
+        last = attempts[-1][1]
+        super().__init__(last.errno, last.strerror)
+        self.attempts = tuple(attempts)
+
+
+def _make_runtime_root():
+    """The scratch root in RUNTIME_DIR/build-tmp. See make_scratch_root()."""
+    dir_fd = statedir.open_state_dir(BUILD_TMP, create=True)
     try:
         name, fd = make_root_in(dir_fd)
-    except OSError:
-        return _make_fallback_root()
     finally:
         os.close(dir_fd)
     return os.path.join(BUILD_TMP, name), fd
 
 
-def _make_fallback_root():
-    """The scratch root in the system temporary directory.
+def _make_fallback_root(parent):
+    """The scratch root in *parent*, the system temporary directory.
 
     The directory is opened as the system names it -- a /tmp that is a
     link is still the system's -- and the root under it refusing a link.
     In a sticky /tmp no other user can replace the root once made.
     """
-    parent = tempfile.gettempdir()
     dir_fd = dirfd.opendir(parent)
     try:
         name, fd = make_root_in(dir_fd)
@@ -335,6 +364,7 @@ def reclaim_roots(openers, pattern, announce=None) -> int:
 
 __all__ = (
     "BUILD_TMP",
+    "NoScratchRoot",
     "make_root_in",
     "make_scratch_root",
     "reclaim_roots",

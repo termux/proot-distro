@@ -357,7 +357,12 @@ def _run_build(
         f"Removing scratch left by {count} interrupted build(s)...",
         phase="build",
     ))
-    tmp_root, tmp_root_fd = make_scratch_root()
+    try:
+        tmp_root, tmp_root_fd = make_scratch_root()
+    except OSError as exc:
+        raise _reported(OperationFailure(
+            f"Build failed: {_no_scratch_message(exc)}"
+        ), context, phase="build", resource=tags[0]) from exc
     engine = None
     interrupted = False
     try:
@@ -498,6 +503,31 @@ def _run_build(
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+def _no_scratch_message(exc: OSError) -> str:
+    """Say where no scratch root could be made, and why (NoScratchRoot).
+
+    Each directory is named, with its reason; one reason is given once
+    when both refused with it, as a full disk makes them.
+    """
+    attempts = getattr(exc, "attempts", None) or ((None, exc),)
+
+    def place(directory):
+        if directory is None:
+            return "the system temporary directory"
+        return f"'{quote_path(directory)}'"
+
+    reasons = [quote_error(error) for _directory, error in attempts]
+    if len(set(reasons)) == 1:
+        places = " or ".join(place(directory) for directory, _ in attempts)
+        return (
+            f"no scratch directory can be made in {places}: {reasons[0]}"
+        )
+    return "no scratch directory can be made in " + " or ".join(
+        f"{place(directory)} ({reason})"
+        for (directory, _error), reason in zip(attempts, reasons)
+    )
+
 
 def _reported(failure, context, *, phase, resource):
     """Say *failure* as an error event and return it marked `reported`.
