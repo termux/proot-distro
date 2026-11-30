@@ -2264,6 +2264,8 @@ class ProotDistro:
             AlreadyExistsError: The ``install_as`` container already exists.
             AuthenticationError: A registry refused the credentials.
             NetworkError: A registry could not be reached.
+            IntegrityError: A base image, or the image ``install_as``
+                installs, failed validation.
             BusyError: The image is locked by another operation.
             OperationCancelledError: Cancelled before completion.
             OperationError: Any other failure.

@@ -552,7 +552,7 @@ another call) holds a lock on that container or image.
 | Method | Specific errors |
 |---|---|
 | `backup` | AlreadyExistsError, BusyError, NotFoundError, UnsupportedOperationError |
-| `build` | AlreadyExistsError, AuthenticationError, BusyError, NetworkError, NotFoundError |
+| `build` | AlreadyExistsError, AuthenticationError, BusyError, IntegrityError, NetworkError, NotFoundError |
 | `clear_cache` | BusyError |
 | `copy` | BusyError, NotFoundError, PartialOperationError |
 | `inspect_run` | BusyError, NotFoundError |

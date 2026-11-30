@@ -367,7 +367,7 @@ def env(tmp_path_factory):
             unreachable=unreachable, unreadable=unreadable,
             misnamed=misnamed,
             absent_refused=absent_refused, tls=tls is not None,
-            tls_refused=tls_refused,
+            tls_refused=tls_refused, tls_garbage=tls_garbage,
             absent_unreachable=absent_unreachable,
         )
     finally:
@@ -548,6 +548,12 @@ def _(e):
     e.pd.build(e.tmp / "auth", tags=["contract/auth:1"])
 @_scenario("build", "BusyError")
 def _(e): e.pd.build(e.context, tags=["contract/locked:1"])
+@_scenario("build", "IntegrityError")
+@needs_openssl
+def _(e):
+    (e.tmp / "garbled").mkdir(exist_ok=True)
+    (e.tmp / "garbled" / "Dockerfile").write_text(f"FROM {e.tls_garbage}\n")
+    e.pd.build(e.tmp / "garbled", tags=["contract/garbled:1"])
 
 @_scenario("push", "NotFoundError")
 def _(e): e.pd.push("contract/uncached:1")
