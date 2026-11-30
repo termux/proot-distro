@@ -47,6 +47,7 @@ import subprocess
 import sys
 from typing import List, Optional, Sequence
 
+# --- Sample preamble: the same in every sample, a test keeps it so. ---
 # Run from a source checkout, a sample imports the package beside it, so it
 # exercises that checkout rather than an installed copy. A sample copied
 # anywhere else adds nothing to the import path: the folder above it could
@@ -57,10 +58,28 @@ if __package__ in (None, "") and os.path.isfile(
 ):
     sys.path.insert(0, _CHECKOUT)
 
+# Say what is missing instead of failing with a traceback. A new major API
+# version may change what the sample relies on, so stop before using one.
+try:
+    from proot_distro.api import API_VERSION
+except ModuleNotFoundError as exc:
+    if exc.name not in ("proot_distro", "proot_distro.api"):
+        raise
+    raise SystemExit(
+        "This sample needs a proot-distro package with the Python API: "
+        "install it, or run the sample from a source checkout."
+    ) from None
+if API_VERSION.split(".")[0] != "1":
+    raise SystemExit(
+        "This sample is written for PRoot-Distro API 1.x, but the installed "
+        f"package provides API {API_VERSION}."
+    )
+# --- End of the sample preamble. ---
+
 from proot_distro.api import ProotDistro, ProotDistroError
 
 
-def _clean(text: str) -> str:
+def _clean(text: object) -> str:
     """Replace control characters in text that came from the container.
 
     The inspected shell and working directory come from the guest's own
