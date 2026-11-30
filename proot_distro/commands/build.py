@@ -23,10 +23,14 @@
 import os
 import sys
 
-from proot_distro.commands.install import _print_install_summary
+from proot_distro.commands.install import (
+    _print_install_summary,
+    _print_name_taken,
+)
 from proot_distro.constants import PROGRAM_NAME
 from proot_distro.helpers.dockerfile import MAX_DOCKERFILE_BYTES
 from proot_distro.message import C, crit_error, log_error, msg
+from proot_distro.operation_errors import AlreadyExistsFailure
 from proot_distro.operations.build import (
     _derive_tag_from_path,
     build_image,
@@ -69,6 +73,16 @@ def command_build(args) -> None:
                 verbose=bool(getattr(args, "verbose", False))
             ),
         )
+    except AlreadyExistsFailure as exc:
+        if getattr(exc, "name", None):
+            # A container was installed under the --install-as name while
+            # the image was built. The install step refused it, and it is
+            # printed as `install` prints that refusal, with what can be
+            # done with the container that is there, as before the service.
+            _print_name_taken(exc)
+        else:
+            crit_error(str(exc))
+        sys.exit(1)
     except RuntimeError as exc:
         # Every failure, not only OperationFailure: --install-as passes on
         # whatever install_container() raises, and an image with no

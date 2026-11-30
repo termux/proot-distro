@@ -40,6 +40,7 @@ from proot_distro.operations import containers as containers_service
 from proot_distro.operations import images as images_service
 from proot_distro.operations import install as install_service
 from proot_distro.operations.context import OperationContext
+from proot_distro.paths import installed_container_names
 
 FINISHED_WITH_ERRORS = (
     "Finished with errors. Some files probably were not deleted."
@@ -124,6 +125,8 @@ def test_build_install_as_a_taken_name_says_how_to_free_it(
         f"'{PROGRAM_NAME} remove taken' first or '{PROGRAM_NAME} reset "
         f"taken' to rebuild."
     ))
+    # Refused before the build, by the build: its message says it all.
+    assert "Start shell:" not in err
 
 
 def test_remove_of_a_container_not_installed_ends_its_sentence(capsys):
@@ -335,6 +338,34 @@ def test_build_install_as_an_entry_replaced_after_the_check_is_an_error(
     assert "Error: the storage of container 'raced' is not usable" in err
     assert err.count("is not usable") == 1
     assert "[!]" not in err
+
+
+def test_build_install_as_a_name_taken_during_the_build_is_refused_as_install(
+        tmp_path, capsys, monkeypatch):
+    """Regression: printed without the hints `install` gives with it.
+
+    A container is installed under the --install-as name after the
+    build checked the name and before its install step, which refuses
+    it as `install` does. Master printed install's refusal and hints;
+    its message named install's `--name NAME`, which `build` does not
+    have, and it now names `--install-as NAME`.
+    """
+    _before_the_install_step(monkeypatch, builders.make_container)
+    err = _exits(command_build, capsys,
+                 **_build_args(tmp_path, install_as="raced"))
+    _refused(err, (
+        "container 'raced' already exists. Specify a different name with "
+        "'--install-as NAME'."
+    ))
+    for hint in (
+        f"Start shell: {PROGRAM_NAME} login raced\n",
+        f"Reinstall:   {PROGRAM_NAME} reset raced\n",
+        f"Uninstall:   {PROGRAM_NAME} remove raced\n",
+    ):
+        assert hint in err
+    assert "--name" not in err
+    # The container that took the name is left as it is.
+    assert installed_container_names() == ["raced"]
 
 
 def test_build_install_as_with_its_staging_replaced_is_an_error(

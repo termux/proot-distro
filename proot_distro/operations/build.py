@@ -444,12 +444,27 @@ def _run_build(
                 f"Installing built image as '{install_as}'...",
                 phase="build-install", resource=install_as,
             )
-            installed = install_container(
-                primary_tag,
-                name=install_as,
-                architecture=target_arch,
-                context=context,
-            )
+            try:
+                installed = install_container(
+                    primary_tag,
+                    name=install_as,
+                    architecture=target_arch,
+                    context=context,
+                )
+            except AlreadyExistsFailure as exc:
+                if getattr(exc, "name", None) != install_as:
+                    raise
+                # Installed under the name while the image was built, after
+                # the check above. The install step refuses it as `install`
+                # does, in words that name install's option; these name the
+                # one the name came from. `name` is kept: the command prints
+                # what can be done with the container that is there.
+                failure = AlreadyExistsFailure(
+                    f"container '{quote_path(install_as)}' already exists. "
+                    f"Specify a different name with '--install-as NAME'."
+                )
+                failure.name = install_as
+                raise failure from exc
 
         inventory = list_images()
         images = []

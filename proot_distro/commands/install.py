@@ -52,18 +52,7 @@ def command_install(args) -> None:
             context=OperationContext(verbose=getattr(args, "verbose", False)),
         )
     except AlreadyExistsFailure as exc:
-        msg()
-        crit_error(str(exc))
-        msg()
-        name = getattr(exc, "name", None)
-        if name:
-            msg(f"{C['CYAN']}Start shell: "
-                f"{C['GREEN']}{PROGRAM_NAME} login {name}{C['RST']}")
-            msg(f"{C['CYAN']}Reinstall:   "
-                f"{C['GREEN']}{PROGRAM_NAME} reset {name}{C['RST']}")
-            msg(f"{C['CYAN']}Uninstall:   "
-                f"{C['GREEN']}{PROGRAM_NAME} remove {name}{C['RST']}")
-            msg()
+        _print_name_taken(exc)
         sys.exit(1)
     except (BusyFailure, NotFoundFailure, InstallValidationFailure) as exc:
         crit_error(str(exc))
@@ -79,6 +68,28 @@ def command_install(args) -> None:
         sys.exit(1)
 
     _print_install_summary(result.name, result.has_entrypoint)
+
+
+def _print_name_taken(exc: AlreadyExistsFailure) -> None:
+    """Render a refusal of a taken name, and what to do with what is there.
+
+    The hints are for a container installed under the name, which the
+    failure carries as ``name``; leftovers, or a name taken as the
+    container was being built, are no container to enter. `build
+    --install-as` prints its install step's refusal the same way.
+    """
+    msg()
+    crit_error(str(exc))
+    msg()
+    name = getattr(exc, "name", None)
+    if name:
+        msg(f"{C['CYAN']}Start shell: "
+            f"{C['GREEN']}{PROGRAM_NAME} login {name}{C['RST']}")
+        msg(f"{C['CYAN']}Reinstall:   "
+            f"{C['GREEN']}{PROGRAM_NAME} reset {name}{C['RST']}")
+        msg(f"{C['CYAN']}Uninstall:   "
+            f"{C['GREEN']}{PROGRAM_NAME} remove {name}{C['RST']}")
+        msg()
 
 
 def _print_install_summary(name, has_entrypoint) -> None:
