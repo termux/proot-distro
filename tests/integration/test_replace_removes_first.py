@@ -432,3 +432,119 @@ def test_a_restore_over_a_container_killed_leaves_no_half_container(
     assert container_entry_lstat(box) is None
     assert installed_container_names() == []
     assert len(_staged()) == 1
+
+
+# ----- a rename aside the system refuses ------------------------------------
+#
+# The old container is moved aside before it is removed, which writes
+# CONTAINERS_DIR itself; the in-place clear it replaced only wrote inside
+# the container. A refusal of that rename escaped as the bare OSError,
+# and `proot-distro reset` printed it as a traceback. Nothing was moved
+# by then, so the container must be intact and nobody told to bring it
+# back.
+
+def _refuse_rename_aside(monkeypatch, err):
+    real = os.rename
+
+    def rename(src, dst, **kwargs):
+        if src == "box" and dst.startswith(".pd-staging-"):
+            raise OSError(err, os.strerror(err))
+        return real(src, dst, **kwargs)
+
+    monkeypatch.setattr(container_staging.os, "rename", rename)
+
+
+def _refuse_containers_dir(monkeypatch):
+    real = statedir.open_state_dir
+
+    def open_state_dir(path, *args, **kwargs):
+        if path == CONTAINERS_DIR:
+            raise PermissionError(13, os.strerror(13))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(statedir, "open_state_dir", open_state_dir)
+
+
+def _reset_cli(_backup):
+    from proot_distro.commands.reset import command_reset
+    from types import SimpleNamespace
+    command_reset(SimpleNamespace(container_name="box"))
+
+
+def _restore_cli(backup):
+    from proot_distro.commands.restore import command_restore
+    from types import SimpleNamespace
+    command_restore(SimpleNamespace(archive=backup))
+
+
+_CLI_REPLACEMENTS = pytest.mark.parametrize(
+    "command", [_reset_cli, _restore_cli], ids=["reset", "restore"],
+)
+
+
+def _assert_kept_and_told(capsys, reason):
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert f"cannot remove the old container 'box': {reason}" in err
+    assert "It was left as it was." in err
+    assert "was removed" not in err
+    assert installed_container_names() == ["box"]
+    assert _content("root/work") == OLD
+    assert _staged() == []
+
+
+@_CLI_REPLACEMENTS
+@pytest.mark.parametrize("err", [13, 16, 30], ids=["EACCES", "EBUSY", "EROFS"])
+def test_a_refused_rename_aside_keeps_the_container(
+        box, backup, monkeypatch, capsys, command, err):
+    _refuse_rename_aside(monkeypatch, err)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as exc:
+        command(backup)
+
+    assert exc.value.code == 1
+    _assert_kept_and_told(capsys, os.strerror(err))
+
+
+@_CLI_REPLACEMENTS
+def test_a_mount_point_is_named_as_the_reason(
+        box, backup, monkeypatch, capsys, command):
+    # rename(2) answers EBUSY for a directory a filesystem is mounted on.
+    _refuse_rename_aside(monkeypatch, 16)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit):
+        command(backup)
+
+    assert "mounted on" in capsys.readouterr().err
+
+
+@_CLI_REPLACEMENTS
+def test_an_unreadable_containers_dir_keeps_the_container(
+        box, backup, monkeypatch, capsys, command):
+    _refuse_containers_dir(monkeypatch)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as exc:
+        command(backup)
+
+    monkeypatch.undo()
+    assert exc.value.code == 1
+    _assert_kept_and_told(capsys, os.strerror(13))
+
+
+@pytest.mark.skipif(os.geteuid() == 0,
+                    reason="root writes a directory whatever its mode")
+def test_reset_with_a_read_only_containers_dir_ends_in_a_message(
+        box, capsys):
+    # The case as found: no stand-in, the kernel itself refuses.
+    os.chmod(CONTAINERS_DIR, 0o555)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            _reset_cli(None)
+    finally:
+        os.chmod(CONTAINERS_DIR, 0o755)
+
+    assert exc.value.code == 1
+    _assert_kept_and_told(capsys, os.strerror(13))

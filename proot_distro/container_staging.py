@@ -74,7 +74,7 @@ from proot_distro.build_scratch import (
 )
 from proot_distro.constants import CONTAINERS_DIR, PROGRAM_NAME
 from proot_distro.interrupts import defer_interrupts, finish_cleanup
-from proot_distro.message import quote_path
+from proot_distro.message import quote_error, quote_path
 from proot_distro.operation_errors import (
     AlreadyExistsFailure, OperationFailure,
 )
@@ -304,8 +304,14 @@ def clear_container(name: str, replacement: Replacement, context, *,
     rename aside (Replacement). A Ctrl-C pressed during that rename is
     raised once it is over, and counts as the first: the removal still
     runs, rather than leave a container's worth of data to the sweep.
+
+    A rename aside that the system refuses leaves the old container
+    untouched, and says so as an OperationFailure (_refused_aside).
     """
-    containers_fd = statedir.open_state_dir(CONTAINERS_DIR)
+    try:
+        containers_fd = statedir.open_state_dir(CONTAINERS_DIR)
+    except OSError as exc:
+        raise _refused_aside(name, exc) from exc
     stopped = None
     try:
         with defer_interrupts():
@@ -316,6 +322,8 @@ def clear_container(name: str, replacement: Replacement, context, *,
         if not replacement.cleared:
             raise
         stopped = exc
+    except OSError as exc:
+        raise _refused_aside(name, exc) from exc
     finally:
         os.close(containers_fd)
     count = 0
@@ -335,6 +343,27 @@ def clear_container(name: str, replacement: Replacement, context, *,
         clear_bar()
     if stopped is not None:
         raise stopped
+
+
+def _refused_aside(name: str, exc: OSError) -> OperationFailure:
+    """The failure clear_container() raises when the rename aside fails.
+
+    It used to escape as the bare OSError, which the CLI's reset printed
+    as a traceback. The rename needs to write CONTAINERS_DIR itself,
+    where the in-place clear it replaced only wrote inside the
+    container, and rename(2) refuses a directory a mount sits on with
+    EBUSY. Nothing was moved or removed by then, so the old container is
+    as it was, and the caller's recovery note (Replacement.lost) is not
+    due.
+    """
+    hint = ""
+    if exc.errno == errno.EBUSY:
+        hint = (" It is in use by the system, as a directory a filesystem "
+                "is mounted on is, and cannot be replaced while it is.")
+    return OperationFailure(
+        f"cannot remove the old container '{name}': {quote_error(exc)}. "
+        f"It was left as it was.{hint}"
+    )
 
 
 def create_staging() -> Staging:
