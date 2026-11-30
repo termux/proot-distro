@@ -489,6 +489,53 @@ def test_install_and_run_handles_interrupt_and_cleans_up(
     assert "Interrupted" in capsys.readouterr().err
 
 
+def test_install_and_run_survives_ctrl_c_during_its_cleanup(
+    monkeypatch, capsys,
+):
+    """Regression: a second Ctrl-C while --remove cleaned up escaped main().
+
+    The first stops the guest command; the second lands in the removal
+    the finally block runs, which caught only ProotDistroError, so the
+    interrupt left main() as a traceback.
+    """
+    module = _load("install_and_run")
+
+    class FakeProcess:
+        returncode = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def communicate(self, *, timeout):
+            raise KeyboardInterrupt
+
+    class FakeApi:
+        def install(self, source, *, name, architecture):
+            return SimpleNamespace(
+                name=name, image_reference=source, architecture=None,
+            )
+
+        def inspect_start(self, name, command, *, environment):
+            return SimpleNamespace(inner_command=tuple(command), work_dir="/")
+
+        def start(self, name, command, **options):
+            return FakeProcess()
+
+        def remove_container(self, name):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+
+    assert module.main(["alpine", "box", "--remove"]) == 130
+    captured = capsys.readouterr()
+    assert "Removed box" not in captured.out
+    assert "box may still be installed" in captured.err
+    assert "proot-distro remove box" in captured.err
+
+
 def test_stream_archives_interrupt_removes_partial_backup(
     monkeypatch, tmp_path, capsys,
 ):

@@ -216,16 +216,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if installed and args.remove and pd is not None:
             # Cleanup is deliberately limited to a container installed by this
             # invocation. A failed install never reaches this branch.
-            try:
-                pd.remove_container(args.name)
-                print(f"Removed {args.name}.")
-            except ProotDistroError as exc:
-                operation = exc.operation or "cleanup"
-                print(
-                    f"{operation} failed during cleanup: {_clean(exc)}",
-                    file=sys.stderr,
-                )
-                status = 1
+            status = _remove(pd, args.name, status)
+    return status
+
+
+def _remove(pd: ProotDistro, name: str, status: int) -> int:
+    """Remove the container this run installed; return the exit status.
+
+    Removal takes a moment, and someone who has just pressed Ctrl-C to
+    stop the guest command often presses it again. The API stops its
+    worker before it raises KeyboardInterrupt, so what is left is to say
+    what state the container may be in -- without a traceback.
+    """
+    try:
+        pd.remove_container(name)
+    except ProotDistroError as exc:
+        operation = exc.operation or "cleanup"
+        print(
+            f"{operation} failed during cleanup: {_clean(exc)}",
+            file=sys.stderr,
+        )
+        return 1
+    except KeyboardInterrupt:
+        print(
+            f"Cleanup was interrupted, so {name} may still be installed. "
+            f"Remove it with: proot-distro remove {name}",
+            file=sys.stderr,
+        )
+        return 130
+    print(f"Removed {name}.")
     return status
 
 
