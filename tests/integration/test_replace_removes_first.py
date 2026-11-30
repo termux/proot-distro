@@ -24,8 +24,9 @@ from pathlib import Path
 
 import pytest
 
-from proot_distro import statedir
+from proot_distro import container_staging, statedir
 from proot_distro.constants import CONTAINERS_DIR, PROGRAM_NAME
+from proot_distro.container_staging import Replacement
 from proot_distro.helpers.docker.cache import save_manifest_cache
 from proot_distro.helpers.docker.media import OCI_LAYER_MEDIA
 from proot_distro.operation_errors import NotFoundFailure
@@ -220,6 +221,109 @@ def test_ctrl_c_during_the_removal_lets_it_finish(box, monkeypatch):
     assert HINT in messages
 
 
+def _ctrl_c_after(monkeypatch, which):
+    """Press Ctrl-C as one of the two renames of a replacement returns.
+
+    *which* is "aside", the old container moved aside, or "in", the new
+    one renamed onto the name: the instants the record of what is lost
+    must not be cut off from the rename (container_staging.Replacement).
+    """
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    real = os.rename
+    fired = []
+
+    def rename(src, dst, **kwargs):
+        real(src, dst, **kwargs)
+        name, staged = (src, dst) if which == "aside" else (dst, src)
+        if not fired and name == "box" and staged.startswith(".pd-staging-"):
+            fired.append(True)
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(container_staging.os, "rename", rename)
+    return fired
+
+
+def _by_reset(context, _backup):
+    reset_container("box", context=context)
+
+
+def _by_restore(context, backup):
+    restore_container(archive_path=backup, context=context)
+
+
+_REPLACEMENTS = pytest.mark.parametrize(
+    "replace,note,rel,data",
+    [(_by_reset, HINT, "etc/hostname", b"from-image\n"),
+     (_by_restore, RESTORE_AGAIN, "root/work", b"backed up")],
+    ids=["reset", "restore"],
+)
+
+
+@_REPLACEMENTS
+def test_ctrl_c_as_the_old_container_is_moved_aside(
+        box, backup, monkeypatch, replace, note, rel, data):
+    # From the rename aside on, the old container is gone: the user is
+    # told so, and the Ctrl-C lets its removal finish, as one pressed
+    # during the removal does.
+    fired = _ctrl_c_after(monkeypatch, "aside")
+    context, messages = _context()
+
+    with pytest.raises(KeyboardInterrupt):
+        replace(context, backup)
+
+    assert fired
+    assert container_entry_lstat(box) is None
+    assert note in messages
+    assert _staged() == []
+    assert not _old_data_anywhere()
+
+
+@_REPLACEMENTS
+def test_a_second_ctrl_c_after_the_move_aside_stops_the_removal(
+        box, backup, monkeypatch, replace, note, rel, data):
+    # The Ctrl-C pressed as the old container was moved aside was the
+    # first: one more during the removal stops it where it stands, and
+    # what is left goes to the sweep.
+    fired = _ctrl_c_after(monkeypatch, "aside")
+    calls = []
+
+    def remove(path, **_kwargs):
+        calls.append(path)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(statedir, "remove_state_tree", remove)
+    context, messages = _context()
+
+    with pytest.raises(KeyboardInterrupt):
+        replace(context, backup)
+
+    assert fired
+    assert len(calls) == 1
+    assert container_entry_lstat(box) is None
+    assert note in messages
+    assert len(_staged()) == 1
+    assert any("was not fully removed" in message for message in messages)
+
+
+@_REPLACEMENTS
+def test_ctrl_c_as_the_new_container_is_renamed_in(
+        box, backup, monkeypatch, replace, note, rel, data):
+    # Once renamed onto the name, the new container is installed: a
+    # Ctrl-C that comes as the rename returns loses nothing, and the
+    # user is not told to bring back what is there.
+    fired = _ctrl_c_after(monkeypatch, "in")
+    context, messages = _context()
+
+    with pytest.raises(KeyboardInterrupt):
+        replace(context, backup)
+
+    assert fired
+    assert installed_container_names() == [box]
+    assert _content(rel) == data
+    assert not any("was removed" in message for message in messages)
+    assert _staged() == []
+
+
 def test_a_reset_killed_while_removing_leaves_the_name_free(box):
     _killed_at("proot_distro.statedir", "remove_state_tree",
                "from proot_distro.operations.reset import reset_container\n"
@@ -255,7 +359,8 @@ def test_a_replacement_of_a_container_removed_meanwhile_is_refused(
     archive = tmp_path / "rootfs.tar"
     builders.make_tar(str(archive), builders.rootfs_members())
     with pytest.raises(NotFoundFailure):
-        install_container(str(archive), name="gone", replace=True)
+        install_container(str(archive), name="gone",
+                          replace=Replacement())
     assert installed_container_names() == []
     assert _staged() == []
 

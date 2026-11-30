@@ -15,8 +15,15 @@
 # A reset, and a restore over a container, has removed the old one by
 # then. They told the user how to get it back only when nothing at all
 # was left under the name, so not when the rename was refused because
-# something had taken it -- whose message says to remove what is there
-# and try again, which a reset can no longer do.
+# something had taken it; and then only when no container was installed
+# under the name, so not when what took it had a rootfs of its own.
+# Whether the old one is lost is recorded as the renames happen now
+# (container_staging.Replacement), not read off the name afterwards.
+#
+# The refusal said to remove what is there and try again, which a reset
+# can no longer do: the manifest.json it reads went with the old
+# container. Once the old one is gone, the refusal says only what is in
+# the way, and the note beside it says what brings the container back.
 
 import os
 from types import SimpleNamespace
@@ -31,7 +38,9 @@ from proot_distro.constants import CONTAINERS_DIR, PROGRAM_NAME
 from proot_distro.helpers.docker.cache import save_manifest_cache
 from proot_distro.helpers.docker.media import OCI_LAYER_MEDIA
 from proot_distro.operations.backup import backup_container
-from proot_distro.paths import container_dir, container_entry_lstat
+from proot_distro.paths import (
+    container_dir, container_entry_lstat, container_is_installed,
+)
 
 ARCH = "x86_64"
 TAKEN = "was taken while the container was being built"
@@ -48,9 +57,9 @@ def _before_commit(monkeypatch, action):
     """Run *action* once everything is built, just before the rename."""
     real = container_staging.Staging.commit
 
-    def commit(self, target):
+    def commit(self, target, *args):
         action(target)
-        return real(self, target)
+        return real(self, target, *args)
 
     monkeypatch.setattr(container_staging.Staging, "commit", commit)
 
@@ -63,6 +72,16 @@ def _take(monkeypatch):
             fh.write("theirs")
 
     _before_commit(monkeypatch, take)
+
+
+def _plant(monkeypatch):
+    """Something takes the name with a container of its own, rootfs and
+    all: rename(2) refuses it, and the name holds an installed container.
+    """
+    def plant(name):
+        os.makedirs(os.path.join(container_dir(name), "rootfs", "etc"))
+
+    _before_commit(monkeypatch, plant)
 
 
 def _swap(monkeypatch):
@@ -95,8 +114,9 @@ def _replace(monkeypatch):
 
 _REFUSALS = pytest.mark.parametrize(
     "refuse,message",
-    [(_take, TAKEN), (_swap, SWAPPED), (_replace, REPLACED)],
-    ids=["taken", "swapped", "replaced"],
+    [(_take, TAKEN), (_plant, TAKEN), (_swap, SWAPPED),
+     (_replace, REPLACED)],
+    ids=["taken", "planted", "swapped", "replaced"],
 )
 
 
@@ -104,6 +124,9 @@ def _lost_as_refused(refuse, name):
     """The old container is gone; what the refusal left is not ours."""
     if refuse is _take:
         assert os.listdir(container_dir(name)) == ["keep"]
+    elif refuse is _plant:
+        assert container_is_installed(name)
+        assert os.listdir(container_dir(name)) == ["rootfs"]
     elif refuse is _replace:
         assert os.readlink(container_dir(name)) == "elsewhere"
     else:
@@ -132,7 +155,11 @@ def test_install_says_a_refused_rename_once(
                                         custom_container_name="box"))
 
     assert exc.value.code == 1
-    _said_once(capsys, message)
+    err = _said_once(capsys, message)
+    # Nothing was lost: install can simply be run again.
+    if message == TAKEN:
+        assert (f"Remove what is there with '{PROGRAM_NAME} remove box' "
+                f"and try again.") in err
 
 
 @pytest.fixture
@@ -167,6 +194,11 @@ def test_reset_says_a_refused_rename_once(
     # bring it back.
     assert (f"Install it again with '{PROGRAM_NAME} install --name box "
             f"--architecture {ARCH} img:1'.") in err
+    # Not a reset again: its record went with the old container.
+    assert "try again" not in err
+    if message == TAKEN:
+        assert (f"Remove what is there with '{PROGRAM_NAME} remove box'."
+                in err)
     _lost_as_refused(refuse, box)
 
 
@@ -186,4 +218,5 @@ def test_a_restore_over_a_container_says_it_is_lost_when_refused(
     assert err.count(message) == 1, err
     assert ("Container 'box' was removed, but the restore did not finish. "
             "Restore the archive again to bring it back.") in err
+    assert "try again" not in err
     _lost_as_refused(refuse, "box")

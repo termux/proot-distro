@@ -73,7 +73,7 @@ from proot_distro.compress import (
 )
 from proot_distro.constants import PROGRAM_NAME
 from proot_distro.container_staging import (
-    clear_container, create_staging, holds_no_container, reclaim_staging,
+    Replacement, clear_container, create_staging, reclaim_staging,
     refuse_leftovers,
 )
 from proot_distro.interrupts import open_tar_member
@@ -490,30 +490,23 @@ def restore_container(
     reads no events (attach_recovery).
     """
     context = context if context is not None else OperationContext()
-    outcome = _Outcome()
+    replacement = Replacement()
     try:
-        return _restore(archive_path, archive_file, context, outcome)
+        return _restore(archive_path, archive_file, context, replacement)
     except BaseException as exc:
-        if outcome.cleared and holds_no_container(outcome.name):
+        if replacement.lost:
             note = (
-                f"Container '{outcome.name}' was removed, but the restore "
-                f"did not finish. Restore the archive again to bring it "
-                f"back."
+                f"Container '{replacement.name}' was removed, but the "
+                f"restore did not finish. Restore the archive again to "
+                f"bring it back."
             )
-            context.error(note, phase="extract", resource=outcome.name)
+            context.error(note, phase="extract", resource=replacement.name)
             attach_recovery(exc, note)
         raise
 
 
-class _Outcome:
-    """What _restore() did that its caller has to know if it fails."""
-
-    def __init__(self) -> None:
-        self.name = None        # the container restored
-        self.cleared = False    # an existing one was removed for it
-
-
-def _restore(archive_path, archive_file, context, outcome) -> ArchiveRestore:
+def _restore(archive_path, archive_file, context,
+             replacement) -> ArchiveRestore:
     """Reinstate a single container from a tar backup.
 
     An archive is expected to hold exactly one container (this is all
@@ -807,10 +800,8 @@ def _restore(archive_path, archive_file, context, outcome) -> ArchiveRestore:
                             f"'{restore_name}'...",
                             phase="extract", resource=restore_name,
                         )
-                        outcome.name = restore_name
-                        outcome.cleared = True
-                        clear_container(restore_name, context,
-                                        phase="extract",
+                        clear_container(restore_name, replacement,
+                                        context, phase="extract",
                                         resource=restore_name)
                     else:
                         # Leftovers under the name are refused with the
@@ -900,7 +891,7 @@ def _restore(archive_path, archive_file, context, outcome) -> ArchiveRestore:
             _write_manifest(*pending_manifest)
 
         # The container exists from here on, complete.
-        staging.commit(restore_name)
+        staging.commit(restore_name, replacement)
 
         clear_bar()
 

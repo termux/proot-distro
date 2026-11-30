@@ -59,7 +59,8 @@ renamed aside first, under a staging name of this process, and removed
 from there: at every moment the name holds the complete old container,
 nothing, or the complete new one, and a process killed during the removal
 leaves the rest to the sweep. Once the old container is gone, a failure
-loses it; the callers say how to get it back.
+loses it; the callers say how to get it back, and a Replacement tells
+them whether it is gone.
 """
 
 import errno
@@ -72,14 +73,12 @@ from proot_distro.build_scratch import (
     make_root_in, reclaim_roots, scratch_name,
 )
 from proot_distro.constants import CONTAINERS_DIR, PROGRAM_NAME
-from proot_distro.interrupts import finish_cleanup
+from proot_distro.interrupts import defer_interrupts, finish_cleanup
 from proot_distro.message import quote_path
 from proot_distro.operation_errors import (
     AlreadyExistsFailure, OperationFailure,
 )
-from proot_distro.paths import (
-    container_entry_lstat, container_is_installed, open_container_dir,
-)
+from proot_distro.paths import container_entry_lstat, open_container_dir
 from proot_distro.progress import clear_bar, draw_count_bar
 
 _PREFIX = ".pd-staging"
@@ -106,6 +105,35 @@ def _lstat_at(dir_fd: int, name: str):
 def _same(entry, own) -> bool:
     return (entry is not None
             and (entry.st_dev, entry.st_ino) == (own.st_dev, own.st_ino))
+
+
+class Replacement:
+    """Whether a reset, or a restore over a container, has lost the old one.
+
+    Both remove the old container before they build the new one
+    (clear_container), so from then on a failure loses it -- unless the
+    new one was renamed onto the name first, since an interrupt, or an
+    event handler that raises, can still stop the operation after that.
+    clear_container() records the first of the two renames here and
+    Staging.commit() the second, each together with the rename itself: a
+    Ctrl-C pressed during a rename is held back until the rename is
+    recorded (defer_interrupts), so none lands between the two.
+
+    What stood under the name once the operation had stopped used to
+    decide it, and that could not tell: something planted there while
+    the new container was built, with a rootfs of its own, passed for
+    it, so the user was not told the old one was gone.
+    """
+
+    def __init__(self) -> None:
+        self.name = None        # the container, once its old copy went
+        self.cleared = False    # the old copy was moved aside
+        self.installed = False  # the new copy was renamed onto the name
+
+    @property
+    def lost(self) -> bool:
+        """True when the old copy is gone and no new one took its place."""
+        return self.cleared and not self.installed
 
 
 class Staging:
@@ -136,14 +164,16 @@ class Staging:
         """Make and open rootfs/ below the staging directory."""
         return dirfd.descend_at(self.fd, ("rootfs",), create=True)
 
-    def commit(self, target: str) -> None:
+    def commit(self, target: str, replacement=None) -> None:
         """Rename the staging directory onto containers/<target>.
 
         Refused, with nothing renamed, if the staging name no longer
         leads to this directory. Refused by rename(2) itself if *target*
         is taken by anything but an empty directory. Refused after the
         fact if *target* is not this directory once renamed, which only
-        a concurrent rename can arrange.
+        a concurrent rename can arrange. *replacement*, given when the
+        old container was removed for this one, records the new one as
+        installed together with the rename (Replacement).
         """
         own = os.fstat(self.fd)
         if not _same(_lstat_at(self._containers_fd, self.name), own):
@@ -151,22 +181,24 @@ class Staging:
                 f"the directory container '{target}' was being built in "
                 f"was replaced; nothing was installed."
             )
-        try:
-            os.rename(self.name, target,
-                      src_dir_fd=self._containers_fd,
-                      dst_dir_fd=self._containers_fd)
-        except OSError as exc:
-            if exc.errno not in _TAKEN:
-                raise
-            raise AlreadyExistsFailure(
-                f"'{target}' was taken while the container was being "
-                f"built, so it was not installed. Remove what is there "
-                f"with '{PROGRAM_NAME} remove {target}' and try again."
-            ) from exc
-        if not _same(_lstat_at(self._containers_fd, target), own):
-            raise OperationFailure(
-                f"container '{target}' was replaced as it was installed."
-            )
+        with defer_interrupts():
+            try:
+                os.rename(self.name, target,
+                          src_dir_fd=self._containers_fd,
+                          dst_dir_fd=self._containers_fd)
+            except OSError as exc:
+                if exc.errno not in _TAKEN:
+                    raise
+                raise AlreadyExistsFailure(
+                    _taken_message(target, replacement)
+                ) from exc
+            if not _same(_lstat_at(self._containers_fd, target), own):
+                raise OperationFailure(
+                    f"container '{target}' was replaced as it was "
+                    f"installed."
+                )
+            if replacement is not None:
+                replacement.installed = True
 
     def discard(self, context, *, phase, resource, interrupted) -> None:
         """Remove the staging directory and everything built in it.
@@ -186,6 +218,26 @@ class Staging:
                 os.close(fd)
             except OSError:
                 pass
+
+
+def _taken_message(target: str, replacement) -> str:
+    """What commit() says when rename(2) found *target* taken.
+
+    Trying again is what to do, unless the old container was removed for
+    this one. Then a reset cannot be repeated -- the manifest.json it
+    reads went with the old container -- and the caller's own note says
+    what brings the container back (Replacement), so this message only
+    says what is in the way.
+    """
+    then = (
+        "." if replacement is not None and replacement.cleared
+        else " and try again."
+    )
+    return (
+        f"'{target}' was taken while the container was being built, so "
+        f"it was not installed. Remove what is there with "
+        f"'{PROGRAM_NAME} remove {target}'{then}"
+    )
 
 
 def remove_left(name: str, what: str, context, *, phase, resource,
@@ -236,7 +288,8 @@ def _move_aside(containers_fd: int, target: str) -> str:
     raise FileExistsError(errno.EEXIST, "no free name to move it to")
 
 
-def clear_container(name: str, context, *, phase, resource) -> None:
+def clear_container(name: str, replacement: Replacement, context, *,
+                    phase, resource) -> None:
     """Remove containers/<name> completely, to build a new one in its place.
 
     For `reset` and for `restore` over an existing container, under the
@@ -247,10 +300,22 @@ def clear_container(name: str, context, *, phase, resource) -> None:
     like the one the in-place clear used to draw. A first Ctrl-C lets the
     removal finish and a second one stops it (remove_left); either way
     the name is already free, and what is left goes to the sweep.
+    *replacement* records the old container as gone together with the
+    rename aside (Replacement). A Ctrl-C pressed during that rename is
+    raised once it is over, and counts as the first: the removal still
+    runs, rather than leave a container's worth of data to the sweep.
     """
     containers_fd = statedir.open_state_dir(CONTAINERS_DIR)
+    stopped = None
     try:
-        aside = _move_aside(containers_fd, name)
+        with defer_interrupts():
+            aside = _move_aside(containers_fd, name)
+            replacement.name = name
+            replacement.cleared = True
+    except KeyboardInterrupt as exc:
+        if not replacement.cleared:
+            raise
+        stopped = exc
     finally:
         os.close(containers_fd)
     count = 0
@@ -264,26 +329,12 @@ def clear_container(name: str, context, *, phase, resource) -> None:
 
     try:
         remove_left(aside, "the old container", context, phase=phase,
-                    resource=resource, on_remove=counted)
+                    resource=resource, interrupted=stopped is not None,
+                    on_remove=counted)
     finally:
         clear_bar()
-
-
-def holds_no_container(name: str) -> bool:
-    """True unless a container is installed under *name*.
-
-    What a reset, or a restore over a container, asks once it has failed:
-    whether the old container it removed is lost, so the user is told how
-    to get it back. Asked of the rootfs, not of the entry. The final
-    rename (Staging.commit) is refused exactly when something took the
-    name meanwhile -- a stranger's directory, a link -- and the old
-    container is lost then too; only nothing at all under the name used
-    to count. An entry the walk will not follow is no container either.
-    """
-    try:
-        return not container_is_installed(name, raise_errors=True)
-    except (OSError, RuntimeError):
-        return True
+    if stopped is not None:
+        raise stopped
 
 
 def create_staging() -> Staging:
@@ -352,10 +403,10 @@ def reclaim_staging(announce=None) -> int:
 
 
 __all__ = (
+    "Replacement",
     "Staging",
     "clear_container",
     "create_staging",
-    "holds_no_container",
     "reclaim_staging",
     "refuse_leftovers",
     "remove_left",

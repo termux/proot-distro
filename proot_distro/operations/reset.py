@@ -21,7 +21,7 @@
 """Shared OCI-backed container reset service."""
 
 from proot_distro.constants import PROGRAM_NAME
-from proot_distro.container_staging import holds_no_container
+from proot_distro.container_staging import Replacement
 from proot_distro.helpers.docker.refs import InvalidReference, parse_reference
 from proot_distro.locking import ContainerLock
 from proot_distro.message import quote_path
@@ -96,17 +96,20 @@ def reset_container(name, *, context=None):
         # the registry unreachable, the image damaged, Ctrl-C -- and with
         # it manifest.json, the record a second reset would need. So the
         # user is told the install that brings it back, and so is an API
-        # caller that reads no events (attach_recovery).
+        # caller that reads no events (attach_recovery). Whether it is
+        # gone is recorded as the two renames happen (Replacement), not
+        # read off what the name holds once the reset has failed.
+        replacement = Replacement()
         try:
             return install_container(
                 image_ref,
                 name=name,
                 architecture=architecture,
                 context=context,
-                replace=True,
+                replace=replacement,
             )
         except BaseException as exc:
-            if holds_no_container(name):
+            if replacement.lost:
                 arch = (f" --architecture {quote_path(architecture)}"
                         if architecture else "")
                 note = (

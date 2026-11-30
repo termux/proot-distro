@@ -154,14 +154,15 @@ def install_container(
     architecture=None,
     allow_insecure=False,
     context=None,
-    replace=False,
+    replace=None,
 ) -> ContainerInstallation:
     """Install a container from an OCI reference, URL, or local archive.
 
-    With *replace*, the container under the name is replaced, which is
-    what `reset` asks for: it must be installed, and it is removed
-    completely before the new one is built (container_staging.
-    clear_container), so the two never take up space at the same time.
+    With *replace*, a container_staging.Replacement, the container under
+    the name is replaced, which is what `reset` asks for: it must be
+    installed, and it is removed completely before the new one is built
+    (container_staging.clear_container), so the two never take up space
+    at the same time. *replace* then records whether a failure lost it.
     """
     context = context if context is not None else OperationContext()
     if not isinstance(image_ref, str) or not image_ref:
@@ -279,7 +280,7 @@ def _run_install(
     allow_insecure: bool = False,
     context=None,
     *,
-    replace: bool = False,
+    replace=None,
 ) -> ContainerInstallation:
     """Inner install logic — called with the container lock already held."""
     context = context if context is not None else OperationContext()
@@ -292,7 +293,7 @@ def _run_install(
     # container exists), leftovers that are no container (refused by
     # refuse_leftovers, with the command that clears them), or nothing.
     installed_now = container_is_installed(install_name, raise_errors=True)
-    if replace:
+    if replace is not None:
         if not installed_now:
             raise NotFoundFailure(
                 f"container '{install_name}' is not installed."
@@ -301,7 +302,7 @@ def _run_install(
             f"Removing the old container '{install_name}'...",
             phase="install", resource=install_name,
         )
-        clear_container(install_name, context,
+        clear_container(install_name, replace, context,
                         phase="install", resource=install_name)
     elif installed_now:
         failure = AlreadyExistsFailure(
@@ -461,7 +462,7 @@ def _run_install(
         setup_fake_sysdata(staging.rootfs_path, container_fd=container_fd)
 
         # The container exists from here on, complete.
-        staging.commit(install_name)
+        staging.commit(install_name, replace)
         installed = True
 
     except KeyboardInterrupt:
