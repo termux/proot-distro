@@ -2009,3 +2009,192 @@ def test_storage_janitor_refuses_unusable_ages(value):
         module.main(["--older-than", value])
 
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("name", ["../escape", "a/b", "", ".hidden", "-x",
+                                  "box\x1b[2J"])
+def test_snapshots_refuse_names_that_are_not_container_names(
+    tmp_path, capsys, name,
+):
+    # The name becomes a folder name before any API call could refuse it.
+    module = _load("snapshots")
+
+    with pytest.raises(SystemExit) as exc:
+        module.main(["create", name, "--store", str(tmp_path)])
+
+    assert exc.value.code == 2
+    assert list(tmp_path.iterdir()) == []
+    assert "\x1b" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [
+    ["guard", "box"],
+    ["create", "box", "--", "true"],
+])
+def test_snapshots_take_a_command_only_for_guard(
+    tmp_path, capsys, argv,
+):
+    module = _load("snapshots")
+
+    assert module.main([*argv[:2], "--store", str(tmp_path), *argv[2:]]) == 2
+    assert "guard needs a command after --" in capsys.readouterr().err
+
+
+def test_snapshots_refuse_to_keep_none(tmp_path):
+    module = _load("snapshots")
+
+    with pytest.raises(SystemExit) as exc:
+        module.main(["create", "box", "--store", str(tmp_path),
+                     "--keep", "0"])
+
+    assert exc.value.code == 2
+
+
+def _snapshot_store(tmp_path, checksum=True, stamp="20261201T101500.123456Z"):
+    folder = tmp_path / "box"
+    folder.mkdir()
+    archive = folder / f"box-{stamp}.tar.gz"
+    archive.write_bytes(b"archive")
+    if checksum is True:
+        checksum = hashlib.sha256(b"archive").hexdigest() + f"  {archive.name}\n"
+    if checksum is not None:
+        (folder / (archive.name + ".sha256")).write_text(checksum)
+    return archive
+
+
+def _restore_api(restored, name="box"):
+    class Api:
+        def restore(self, archive):
+            restored.append(archive)
+            return SimpleNamespace(container=SimpleNamespace(name=name))
+    return Api
+
+
+def test_snapshots_rollback_asks_on_a_terminal(monkeypatch, tmp_path, capsys):
+    module = _load("snapshots")
+    archive = _snapshot_store(tmp_path)
+    restored = []
+    monkeypatch.setattr(module, "ProotDistro", _facade(_restore_api(restored)))
+    monkeypatch.setattr(sys, "stdin", _Stdio(tty=True))
+    answers = iter(["", "y"])
+    questions = []
+    monkeypatch.setattr("builtins.input",
+                        lambda question: questions.append(question)
+                        or next(answers))
+    argv = ["rollback", "box", "--store", str(tmp_path)]
+
+    assert module.main(argv) == 0
+    assert restored == []
+    assert "Nothing was changed." in capsys.readouterr().out
+
+    assert module.main(argv) == 0
+    assert restored == [archive]
+    assert questions[0] == (
+        "Replace box with the snapshot from 2026-12-01 10:15:00 UTC? "
+        "Changes made since are lost. [y/N] "
+    )
+
+
+def test_snapshots_rollback_will_not_ask_without_a_terminal(
+    monkeypatch, tmp_path, capsys,
+):
+    module = _load("snapshots")
+    _snapshot_store(tmp_path)
+    restored = []
+    monkeypatch.setattr(module, "ProotDistro", _facade(_restore_api(restored)))
+
+    assert module.main(["rollback", "box", "--store", str(tmp_path)]) == 2
+    assert restored == []
+    assert "add --yes" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("checksum", [
+    None, "not a checksum\n", "0" * 64 + "  another-file.tar.gz\n",
+])
+def test_snapshots_restore_an_unverifiable_archive_with_a_warning(
+    monkeypatch, tmp_path, capsys, checksum,
+):
+    module = _load("snapshots")
+    archive = _snapshot_store(tmp_path, checksum=checksum)
+    restored = []
+    monkeypatch.setattr(module, "ProotDistro", _facade(_restore_api(restored)))
+
+    assert module.main(["rollback", "box", "--store", str(tmp_path),
+                        "--yes"]) == 0
+    assert restored == [archive]
+    assert "cannot be verified" in capsys.readouterr().err
+
+
+def test_snapshots_refuse_an_archive_that_fails_its_checksum(
+    monkeypatch, tmp_path, capsys,
+):
+    module = _load("snapshots")
+    _snapshot_store(tmp_path, checksum="0" * 64 + "  box-20261201T101500"
+                                       ".123456Z.tar.gz\n")
+    restored = []
+    monkeypatch.setattr(module, "ProotDistro", _facade(_restore_api(restored)))
+
+    assert module.main(["rollback", "box", "--store", str(tmp_path),
+                        "--yes"]) == 1
+    assert restored == []
+    assert "does not match its checksum" in capsys.readouterr().err
+
+
+def test_snapshots_say_when_the_archive_held_another_container(
+    monkeypatch, tmp_path, capsys,
+):
+    module = _load("snapshots")
+    _snapshot_store(tmp_path)
+    monkeypatch.setattr(module, "ProotDistro",
+                        _facade(_restore_api([], name="other")))
+
+    assert module.main(["rollback", "box", "--store", str(tmp_path),
+                        "--yes"]) == 0
+    assert "held the container other" in capsys.readouterr().err
+
+
+def test_snapshots_pick_a_snapshot_by_its_name(monkeypatch, tmp_path, capsys):
+    module = _load("snapshots")
+    old = _snapshot_store(tmp_path)
+    restored = []
+    monkeypatch.setattr(module, "ProotDistro", _facade(_restore_api(restored)))
+    argv = ["rollback", "box", "--store", str(tmp_path), "--yes"]
+
+    assert module.main([*argv[:2], old.name, *argv[2:]]) == 0
+    assert restored == [old]
+    assert module.main([*argv[:2], "../../etc/passwd", *argv[2:]]) == 1
+    assert "No snapshot of box named ../../etc/passwd" in (
+        capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize("error, hint", [
+    (BusyError, "Stop the container's sessions first"),
+    (NotFoundError, "list_containers.py shows the installed containers"),
+])
+def test_snapshots_explain_a_busy_or_missing_container(
+    monkeypatch, tmp_path, capsys, error, hint,
+):
+    module = _load("snapshots")
+
+    class Api(_FailingApi):
+        def backup(self, name, output):
+            raise error("refused", operation="backup")
+
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
+
+    assert module.main(["create", "box", "--store", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert "backup failed: refused" in err and hint in err
+
+
+def test_snapshots_report_an_unusable_store(monkeypatch, tmp_path, capsys):
+    module = _load("snapshots")
+    store = tmp_path / "not-a-folder"
+    store.write_text("")
+    monkeypatch.setattr(module, "ProotDistro", _facade(_FailingApi))
+
+    assert module.main(["create", "box", "--store", str(store)]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("snapshots failed:")
+    assert "Traceback" not in err

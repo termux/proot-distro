@@ -530,3 +530,145 @@ def test_storage_janitor_will_not_apply_unasked_without_a_terminal(
 
     assert "add --yes" in capfd.readouterr().err
     assert image_references() == ["e2e/unused:1", "e2e/used:1"]
+
+
+def rootfs_file(container, path):
+    return Path(container_rootfs(container)) / path.lstrip("/")
+
+
+def snapshot_files(store, container):
+    return sorted(path.name for path in (store / container).iterdir())
+
+
+def test_snapshots_create_list_and_roll_back(tmp_path, builders, capfd):
+    builders.make_container("e2e-snap", files={"/etc/state": b"v1\n"})
+    module = load("snapshots")
+    store = tmp_path / "store"
+
+    assert module.main(["create", "e2e-snap", "--store", str(store)]) == 0
+    archive, checksum = snapshot_files(store, "e2e-snap")
+    assert re.fullmatch(r"e2e-snap-\d{8}T\d{6}\.\d{6}Z\.tar\.gz", archive)
+    assert checksum == archive + ".sha256"
+    digest = hashlib.sha256((store / "e2e-snap" / archive).read_bytes())
+    assert (store / "e2e-snap" / checksum).read_text() == (
+        f"{digest.hexdigest()}  {archive}\n"
+    )
+    assert (store / "e2e-snap").stat().st_mode & 0o077 == 0
+    assert f"Saved {archive}" in capfd.readouterr().out
+
+    assert module.main(["list", "e2e-snap", "--store", str(store)]) == 0
+    assert f"{archive}  " in capfd.readouterr().out
+
+    rootfs_file("e2e-snap", "/etc/state").write_bytes(b"v2\n")
+    rootfs_file("e2e-snap", "/etc/new").write_bytes(b"later\n")
+
+    assert module.main(["rollback", "e2e-snap", "--store", str(store),
+                        "--yes"]) == 0
+    out = capfd.readouterr().out
+    assert "Checksum verified." in out
+    assert "Rolled e2e-snap back to" in out
+    assert rootfs_file("e2e-snap", "/etc/state").read_bytes() == b"v1\n"
+    assert not rootfs_file("e2e-snap", "/etc/new").exists()
+
+
+def test_snapshots_rotate_only_their_own_files(tmp_path, builders, capfd):
+    builders.make_container("e2e-rot")
+    module = load("snapshots")
+    store = tmp_path / "store"
+    folder = store / "e2e-rot"
+    folder.mkdir(parents=True)
+    # A link named like the oldest snapshot, to a file outside the store,
+    # and a file of the user's own: rotation must leave both alone.
+    outside = tmp_path / "precious.tar.gz"
+    outside.write_bytes(b"not a snapshot")
+    decoy = folder / "e2e-rot-20000101T000000.000000Z.tar.gz"
+    decoy.symlink_to(outside)
+    (folder / "notes.txt").write_text("mine\n")
+
+    for _ in range(3):
+        assert module.main(["create", "e2e-rot", "--store", str(store),
+                            "--keep", "2"]) == 0
+
+    archives = [name for name in snapshot_files(store, "e2e-rot")
+                if name.endswith(".tar.gz") and name != decoy.name]
+    assert len(archives) == 2
+    assert "Removed the old snapshot" in capfd.readouterr().out
+    for name in archives:
+        assert (folder / (name + ".sha256")).is_file()
+    assert decoy.is_symlink() and outside.read_bytes() == b"not a snapshot"
+    assert (folder / "notes.txt").read_text() == "mine\n"
+
+
+def test_snapshots_refuse_a_damaged_archive(tmp_path, builders, capfd):
+    builders.make_container("e2e-rot2", files={"/etc/state": b"v1\n"})
+    module = load("snapshots")
+    store = tmp_path / "store"
+    assert module.main(["create", "e2e-rot2", "--store", str(store)]) == 0
+    archive = next((store / "e2e-rot2").glob("*.tar.gz"))
+    data = bytearray(archive.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    archive.write_bytes(bytes(data))
+    rootfs_file("e2e-rot2", "/etc/state").write_bytes(b"v2\n")
+    capfd.readouterr()
+
+    assert module.main(["rollback", "e2e-rot2", "--store", str(store),
+                        "--yes"]) == 1
+
+    assert "does not match its checksum" in capfd.readouterr().err
+    assert rootfs_file("e2e-rot2", "/etc/state").read_bytes() == b"v2\n"
+
+
+def _changing_after_snapshot(monkeypatch, module, container):
+    """Make the guarded command 'change' the container: right after the
+    snapshot, as the command would. A fake proot cannot write into it."""
+    create = module._create
+
+    def create_then_change(*args, **kwargs):
+        snapshot = create(*args, **kwargs)
+        rootfs_file(container, "/etc/state").write_bytes(b"broken\n")
+        return snapshot
+
+    monkeypatch.setattr(module, "_create", create_then_change)
+
+
+def test_snapshots_guard_rolls_back_a_failed_command(
+        tmp_path, builders, fake_proot, monkeypatch, capfd):
+    builders.make_container("e2e-guard", files={"/etc/state": b"good\n"})
+    module = load("snapshots")
+    _changing_after_snapshot(monkeypatch, module, "e2e-guard")
+
+    status = module.main([
+        "guard", "e2e-guard", "--store", str(tmp_path / "store"), "--auto",
+        "--", "pd-sample-exit-7",
+    ])
+
+    assert status == 7
+    captured = capfd.readouterr()
+    assert "The command failed (exit status 7)." in captured.err
+    assert "Rolled e2e-guard back to" in captured.out
+    assert rootfs_file("e2e-guard", "/etc/state").read_bytes() == b"good\n"
+
+
+def test_snapshots_guard_keeps_a_successful_command_and_asks_otherwise(
+        tmp_path, builders, fake_proot, monkeypatch, capfd):
+    builders.make_container("e2e-guard2", files={"/etc/state": b"good\n"})
+    module = load("snapshots")
+    store = tmp_path / "store"
+    _changing_after_snapshot(monkeypatch, module, "e2e-guard2")
+
+    assert module.main(["guard", "e2e-guard2", "--store", str(store),
+                        "--", "true"]) == 0
+    assert "stays as a restore point" in capfd.readouterr().out
+    assert rootfs_file("e2e-guard2", "/etc/state").read_bytes() == (
+        b"broken\n"
+    )
+
+    # Failing without --auto and without a terminal to ask on: nothing is
+    # rolled back, and the way to do it is printed.
+    assert module.main(["guard", "e2e-guard2", "--store", str(store),
+                        "--", "pd-sample-exit-7"]) == 7
+    err = capfd.readouterr().err
+    assert "To undo its changes: snapshots.py rollback e2e-guard2 " in err
+    assert rootfs_file("e2e-guard2", "/etc/state").read_bytes() == (
+        b"broken\n"
+    )

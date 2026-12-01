@@ -60,6 +60,7 @@ inline comments before adapting them for an application.
 | `build_image.py` | Builds, structured events, cancellation, build arguments, isolated storage, two credential providers (one asks on demand), a Dockerfile from standard input and an archive to standard output, and optional pushes. |
 | `background_service.py` | Detached sessions: a server or daemon started with an append-only log, a wait until its port answers, a status list, and a stop that the API escalates by itself. |
 | `storage_janitor.py` | Joining image and container records by `image_id`, a dry run by default, removing unused cached images and orphan layers, and carrying on past a busy image. |
+| `snapshots.py` | Dated backups to paths with checksums and rotation, verified rollback with confirmation, and a guard that snapshots, runs a risky command, and rolls back when it fails. |
 | `container_manager_tui.py` | A complete interactive terminal interface for listing, installing, removing, and opening shells in containers. |
 
 The TUI sample uses Python's standard-library `curses` module and has no extra
