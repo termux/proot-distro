@@ -20,9 +20,11 @@
 
 """Interactive terminal container manager built with the Python API.
 
-This sample combines several public API operations in one application. It can
-list installed containers, install an image, remove a selected container, and
-open an interactive login shell in a selected container.
+This sample combines most of the public API in one application. Three
+views list the installed containers, the cached images and the running
+sessions. From them you can install, rename, back up, reset and remove
+containers, open a shell in one, remove cached images, delete orphan
+layers, and stop sessions.
 
 Run it from the project root::
 
@@ -30,39 +32,54 @@ Run it from the project root::
 
 Controls::
 
-    Up/Down or j/k   Select a container
-    Enter or s       Open an interactive shell
-    i                Install an image or archive
-    d or x           Remove the selected container after confirmation
-    r                Refresh the container list
+    Tab, 1, 2, 3     Switch between Containers, Images and Sessions
+    Up/Down or j/k   Select an entry
+    Esc or Ctrl-C    Cancel the running operation
+    r                Refresh every view
     ?                Show help
     q                Quit
+
+    Containers   Enter or s: shell   i: install   n: rename   b: back up
+                 R: reset   d or x: remove
+    Images       d or x: remove the image   c: delete orphan layers
+    Sessions     t: stop (SIGTERM)   x: kill (SIGKILL)
 
 The interface uses only :mod:`curses` from Python's standard library. It is
 intended for Linux and Termux terminals. A working ``proot`` executable is
 required only when launching a shell.
 
 Unless a ``RuntimeConfig`` is supplied when adapting this example, the API
-uses the same containers and cache as the ``proot-distro`` command-line tool.
-Installation and removal therefore change real local state. Existing
-containers are never overwritten, and removal always asks for confirmation.
+uses the same containers, cache and sessions as the ``proot-distro``
+command-line tool, so every action changes real local state. Existing
+containers are never overwritten, and everything destructive asks first.
 
-The application is deliberately single-threaded. API operations run one at a
-time, while structured events update the status line. Before a guest shell is
-started, curses restores the terminal to its normal mode. The TUI mode is
-restored after the shell exits, even when startup fails or is interrupted.
+Operations run in a background thread, one at a time, so the screen stays
+alive while an install downloads: it shows the progress the API reports,
+and Esc cancels the operation through its cancel_event. The background
+thread only calls the API and queues what it learns; everything that
+touches curses happens in the main thread, which polls that queue. Ctrl-C
+raises KeyboardInterrupt in the main thread only (see "Threads" in
+API.md), so the interface turns it into a cancellation as well, and quits
+on it when nothing is running. A guest shell needs the terminal, so it
+runs in the main thread, with curses suspended until the shell exits.
 
 Image references and architectures come from a container's metadata, which
-the container can rewrite. Event and error text can quote a registry. curses
-does not make such text harmless, so everything the interface shows passes
-through _printable() first. See its docstring for what curses would do.
+the container can rewrite. Session command lines are what other programs
+gave them. Event and error text can quote a registry. curses does not make
+such text harmless, so everything the interface shows passes through
+_printable() first. See its docstring for what curses would do.
 """
 
 import curses
 import os
+from pathlib import Path
+import queue
+import shlex
 import sys
+import threading
+import time
 import unicodedata
-from typing import List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 # --- Sample preamble: the same in every sample, a test keeps it so. ---
 # Run from a source checkout, a sample imports the package beside it, so it
@@ -95,9 +112,12 @@ if API_VERSION.split(".")[0] != "1":
 
 from proot_distro.api import (
     ContainerInfo,
+    ImageInfo,
+    OperationCancelledError,
     OperationEvent,
     ProotDistro,
     ProotDistroError,
+    SessionInfo,
 )
 
 
@@ -107,6 +127,32 @@ _HEADER_PAIR = 1
 _SELECTED_PAIR = 2
 _STATUS_PAIR = 3
 _ERROR_PAIR = 4
+
+_TABS = ("containers", "images", "sessions")
+_TITLES = {"containers": "Containers", "images": "Images",
+           "sessions": "Sessions"}
+_FOOTERS = {
+    "containers": (
+        "Up/Down: select   Enter/s: shell   i: install   d/x: remove",
+        "r: refresh   ?: help   q: quit",
+    ),
+    "images": (
+        "Up/Down: select   d/x: remove image   c: delete orphan layers",
+        "Tab: next view   r: refresh   ?: help   q: quit",
+    ),
+    "sessions": (
+        "Up/Down: select   t: stop (TERM)   x: kill (KILL)",
+        "Tab: next view   r: refresh   ?: help   q: quit",
+    ),
+}
+_ESCAPE = 27
+# How often the main thread looks at the queue when no key is pressed.
+_POLL_MS = 100
+# How long quitting waits for a cancelled operation. The API kills its
+# worker ten seconds after a cancel it ignores, so this is never reached
+# while the API keeps its word.
+_LEAVE_SECONDS = 30.0
+_SPINNER = "|/-\\"
 
 
 def _printable(text: object) -> str:
@@ -165,38 +211,187 @@ def _fit(text: object, width: int) -> str:
     return clipped + " " * (width - sum(map(_cell_width, clipped)))
 
 
+def _size(value: int) -> str:
+    amount = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if amount < 1024:
+            return f"{amount:.0f} {unit}" if unit == "B" else f"{amount:.1f} {unit}"
+        amount /= 1024
+    return f"{amount:.1f} TiB"
+
+
+class _Operation:
+    """An API call running in the background thread."""
+
+    def __init__(self, label: str, done: Callable[[object], None]) -> None:
+        self.label = label
+        # Set from the main thread; the API checks it about ten times a
+        # second in the background thread.
+        self.cancel = threading.Event()
+        self.done = done
+        self.thread: Optional[threading.Thread] = None
+
+
 class ContainerManager:
     """State and event loop for the interactive container manager.
 
     ``api`` is optional so the class can be reused with a specially configured
     ``ProotDistro`` instance. The normal sample path creates an instance whose
-    event handler writes progress messages to this TUI.
+    event handler queues progress messages for this TUI.
+
+    Only the main thread touches curses and this object's state. The
+    background thread runs one API call at a time and puts what it learns
+    into ``inbox``: ``("event", OperationEvent)`` while it works, then
+    ``("done", result)`` or ``("failed", exception)``. _drain() applies
+    those in the main thread.
     """
 
     def __init__(self, screen, api: Optional[ProotDistro] = None) -> None:
         """Initialize terminal state and an optional injectable API facade."""
         self.screen = screen
         self.containers: List[ContainerInfo] = []
-        self.selected = 0
-        self.top = 0
+        self.images: List[ImageInfo] = []
+        self.sessions: List[SessionInfo] = []
+        self.tab = "containers"
+        self.cursor: Dict[str, int] = {tab: 0 for tab in _TABS}
+        self.offset: Dict[str, int] = {tab: 0 for tab in _TABS}
         self.status = "Loading containers..."
         self.status_is_error = False
         self.terminal_suspended = False
+        self.inbox: "queue.Queue[tuple]" = queue.Queue()
+        self.operation: Optional[_Operation] = None
+        # (current, total) of the last progress event that had a total.
+        self.progress: Optional[tuple] = None
 
         # Configure input once. curses.wrapper() is responsible for restoring
-        # the original terminal settings after run() returns.
+        # the original terminal settings after run() returns. getch() waits
+        # at most _POLL_MS, so the queue is looked at even with no key.
         self.screen.keypad(True)
-        self.screen.timeout(-1)
+        self.screen.timeout(_POLL_MS)
         try:
             curses.curs_set(0)
         except curses.error:
             # Some small or unusual terminals cannot change cursor visibility.
             pass
+        try:
+            # Esc otherwise waits a second to tell itself apart from the
+            # start of an arrow key's escape sequence.
+            curses.set_escdelay(25)
+        except (AttributeError, curses.error):
+            pass
         self._initialize_colors()
 
-        # Event handlers run synchronously in the calling thread. That makes it
-        # safe to update curses without locks while install() reports progress.
-        self.api = api or ProotDistro(event_handler=self._handle_event)
+        # The handler may run in the background thread, so it only queues.
+        self.api = api or ProotDistro(event_handler=self._queue_event)
+
+    # --- Selection, per view ------------------------------------------
+
+    @property
+    def selected(self) -> int:
+        """Index of the selected entry in the current view."""
+        return self.cursor[self.tab]
+
+    @selected.setter
+    def selected(self, value: int) -> None:
+        self.cursor[self.tab] = value
+
+    @property
+    def top(self) -> int:
+        """Index of the first entry shown in the current view."""
+        return self.offset[self.tab]
+
+    @top.setter
+    def top(self, value: int) -> None:
+        self.offset[self.tab] = value
+
+    def _entries(self) -> list:
+        return {
+            "containers": self.containers,
+            "images": self.images,
+            "sessions": self.sessions,
+        }[self.tab]
+
+    def _selected_entry(self):
+        """Return the selected entry of the current view, if any."""
+        if not self._entries():
+            return None
+        self._keep_selection_visible()
+        return self._entries()[self.selected]
+
+    def _selected_container(self) -> Optional[ContainerInfo]:
+        """Return the selected container, if the inventory is non-empty."""
+        if not self.containers:
+            return None
+        tab, self.tab = self.tab, "containers"
+        try:
+            return self._selected_entry()
+        finally:
+            self.tab = tab
+
+    def _visible_rows(self) -> int:
+        """Return the number of list rows available in the current terminal."""
+        height, _ = self.screen.getmaxyx()
+        return max(1, height - 6)
+
+    def _keep_selection_visible(self) -> None:
+        """Clamp the selection and scroll offset to the current inventory."""
+        entries = self._entries()
+        if not entries:
+            self.selected = 0
+            self.top = 0
+            return
+        self.selected = min(max(0, self.selected), len(entries) - 1)
+        rows = self._visible_rows()
+        if self.selected < self.top:
+            self.top = self.selected
+        elif self.selected >= self.top + rows:
+            self.top = self.selected - rows + 1
+        maximum_top = max(0, len(entries) - rows)
+        self.top = min(max(0, self.top), maximum_top)
+
+    def _move_selection(self, change: int) -> None:
+        """Move the selection by *change* rows and clamp it to the inventory."""
+        if self._entries():
+            self.selected += change
+            self._keep_selection_visible()
+
+    def _replace(self, tab: str, entries: Sequence, key: Callable,
+                 preferred=None) -> None:
+        """Show new *entries* in *tab*, keeping a named or current selection."""
+        current, self.tab = self.tab, tab
+        try:
+            old = self._entries()
+            if preferred is None and old:
+                preferred = key(old[min(self.selected, len(old) - 1)])
+            setattr(self, tab, list(entries))
+            new = self._entries()
+            for index, entry in enumerate(new):
+                if key(entry) == preferred:
+                    self.selected = index
+                    break
+            else:
+                self.selected = min(self.selected, max(0, len(new) - 1))
+            self._keep_selection_visible()
+        finally:
+            self.tab = current
+
+    def _set_containers(self, containers, preferred=None) -> None:
+        self._replace("containers", containers, lambda c: c.name, preferred)
+
+    def _set_images(self, images) -> None:
+        self._replace("images", images,
+                      lambda i: (i.identifier, i.architecture))
+
+    def _set_sessions(self, sessions) -> None:
+        self._replace("sessions", sessions, lambda s: s.pid)
+
+    def _reload_containers(self, preferred_name: Optional[str] = None) -> None:
+        """Reload the container inventory now, in this thread."""
+        # list_containers() returns a deterministic tuple of immutable records.
+        # A list is used internally because selection is index-based.
+        self._set_containers(self.api.list_containers(), preferred_name)
+
+    # --- Status and events ---------------------------------------------
 
     def _initialize_colors(self) -> None:
         """Define optional colors while remaining usable on monochrome TTYs."""
@@ -228,8 +423,13 @@ class ContainerManager:
         self.status = message
         self.status_is_error = error
 
-    def _handle_event(self, event: OperationEvent) -> None:
-        """Display structured API events without parsing their message text."""
+    def _queue_event(self, event: OperationEvent) -> None:
+        """The API's event handler. It may run in the background thread,
+        so it does nothing but queue the event for the main thread."""
+        self.inbox.put(("event", event))
+
+    def _apply_event(self, event: OperationEvent) -> None:
+        """Show structured API events without parsing their message text."""
         context = event.phase or event.operation
         progress = ""
         if event.current is not None:
@@ -238,17 +438,135 @@ class ContainerManager:
                 progress += f"/{event.total}"
             if event.unit:
                 progress += f" {event.unit}"
+            if event.total:
+                self.progress = (event.current, event.total)
         self._set_status(f"{context}{progress}: {event.message}")
 
-        # Session startup can emit an event after endwin() has handed the
-        # terminal to the guest. Never let curses overwrite that shell.
+    def _handle_event(self, event: OperationEvent) -> None:
+        """Apply one event and redraw at once."""
+        self._apply_event(event)
+        # A shell may own the terminal. Never let curses overwrite it.
         if not self.terminal_suspended:
             try:
                 self._draw()
             except curses.error:
-                # A failed redraw (for instance mid-resize) must not abort
-                # the API operation that reported this event.
+                # A failed redraw (for instance mid-resize) must not stop
+                # the interface.
                 pass
+
+    # --- Background operations -----------------------------------------
+
+    def _busy(self) -> bool:
+        """Refuse to start a second operation while one runs."""
+        if self.operation is None:
+            return False
+        self._set_status(
+            f"Busy: {self.operation.label}. Wait, or press Esc to cancel it.",
+            error=True,
+        )
+        return True
+
+    def _begin(self, label: str, work: Callable[[threading.Event], object],
+               done: Callable[[object], None]) -> bool:
+        """Run ``work(cancel_event)`` in the background thread.
+
+        *work* calls the API and returns what *done* needs; it must not
+        touch curses or this object's state. *done* runs later in the main
+        thread with that value. A failure is shown in the status line.
+        """
+        if self._busy():
+            return False
+        operation = _Operation(label, done)
+
+        def run() -> None:
+            try:
+                outcome = ("done", work(operation.cancel))
+            except BaseException as exc:
+                # Whatever it is, the main thread must learn that the
+                # operation is over, or the interface stays busy forever.
+                outcome = ("failed", exc)
+            self.inbox.put(outcome)
+
+        operation.thread = threading.Thread(
+            target=run, name=f"pd-tui: {label}", daemon=True,
+        )
+        self.operation = operation
+        self.progress = None
+        self._set_status(f"{label}...")
+        operation.thread.start()
+        return True
+
+    def _drain(self) -> None:
+        """Apply what the background thread reported. Main thread only."""
+        while True:
+            try:
+                kind, payload = self.inbox.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "event":
+                self._apply_event(payload)
+                continue
+            operation, self.operation = self.operation, None
+            self.progress = None
+            if operation is None:
+                continue
+            if kind == "failed":
+                self._report_failure(operation.label, payload)
+                continue
+            try:
+                operation.done(payload)
+            except Exception as exc:
+                # Showing a result must not take the interface down.
+                self._set_status(f"{operation.label}: cannot show the "
+                                 f"result: {type(exc).__name__}: {exc}",
+                                 error=True)
+
+    def _report_failure(self, label: str, exc: BaseException) -> None:
+        if isinstance(exc, OperationCancelledError):
+            self._set_status(f"{label}: cancelled.", error=True)
+        elif isinstance(exc, ProotDistroError):
+            self._set_status(f"{exc.operation or label} failed: {exc}",
+                             error=True)
+        else:
+            self._set_status(f"{label} failed: {type(exc).__name__}: {exc}",
+                             error=True)
+
+    def _cancel(self) -> bool:
+        """Ask the running operation to stop. False when nothing runs."""
+        if self.operation is None:
+            return False
+        if not self.operation.cancel.is_set():
+            self.operation.cancel.set()
+            self._set_status(f"Cancelling: {self.operation.label}...")
+        return True
+
+    def _settle(self, timeout: float = _LEAVE_SECONDS) -> None:
+        """Wait for the running operation to end, then apply its outcome."""
+        operation = self.operation
+        if operation is not None and operation.thread is not None:
+            operation.thread.join(timeout)
+        self._drain()
+
+    def _wait_for_operation(self) -> None:
+        """Keep the screen alive until a cancelled operation has stopped."""
+        deadline = time.monotonic() + _LEAVE_SECONDS
+        while self.operation is not None and time.monotonic() < deadline:
+            try:
+                self._drain()
+                if self.operation is None:
+                    return
+                self._set_status(f"Waiting for {self.operation.label} to "
+                                 "stop and clean up...")
+                self._draw()
+                self.screen.getch()
+            except KeyboardInterrupt:
+                # The cancel is on its way; leaving now would orphan the
+                # API's worker before it has cleaned up.
+                continue
+            except curses.error:
+                time.sleep(_POLL_MS / 1000)
+
+    # --- Drawing -------------------------------------------------------
 
     def _safe_addstr(
         self,
@@ -280,25 +598,78 @@ class ContainerManager:
             # when the character was displayed. A TUI should keep running.
             pass
 
-    def _visible_rows(self) -> int:
-        """Return the number of list rows available in the current terminal."""
-        height, _ = self.screen.getmaxyx()
-        return max(1, height - 6)
-
-    def _keep_selection_visible(self) -> None:
-        """Clamp the selection and scroll offset to the current inventory."""
-        if not self.containers:
-            self.selected = 0
-            self.top = 0
+    def _draw_tabs(self, width: int) -> None:
+        """Row 1: the views, and what runs in the background."""
+        x = 0
+        for number, tab in enumerate(_TABS, 1):
+            label = f" {number}:{_TITLES[tab]} "
+            attribute = (
+                self._style(_SELECTED_PAIR, curses.A_REVERSE)
+                if tab == self.tab else 0
+            )
+            self._safe_addstr(1, x, label, attribute)
+            x += len(label) + 1
+        if self.operation is None:
             return
-        self.selected = min(max(0, self.selected), len(self.containers) - 1)
-        rows = self._visible_rows()
-        if self.selected < self.top:
-            self.top = self.selected
-        elif self.selected >= self.top + rows:
-            self.top = self.selected - rows + 1
-        maximum_top = max(0, len(self.containers) - rows)
-        self.top = min(max(0, self.top), maximum_top)
+        spinner = _SPINNER[int(time.monotonic() * 8) % len(_SPINNER)]
+        busy = f"{spinner} {self.operation.label}"
+        if self.progress is not None:
+            current, total = self.progress
+            done = max(0.0, min(1.0, current / total))
+            filled = int(done * 10)
+            busy += f" [{'#' * filled}{'-' * (10 - filled)}] {int(done * 100)}%"
+        busy += "  Esc: cancel"
+        start = max(x + 1, width - sum(map(_cell_width, _printable(busy))))
+        self._safe_addstr(1, start, busy, curses.A_BOLD, width - start)
+
+    def _container_rows(self, width: int) -> tuple:
+        name_width = min(26, max(14, width // 4))
+        arch_width = 14
+        source_width = max(1, width - name_width - arch_width - 5)
+        heading = (
+            f"  {'NAME':<{name_width}} "
+            f"{'ARCHITECTURE':<{arch_width}} SOURCE"
+        )
+        rows = [
+            f"{_fit(container.name, name_width)} "
+            f"{_fit(container.architecture or 'unknown', arch_width)} "
+            f"{_fit(container.image_reference or 'local archive', source_width)}"
+            for container in self.containers
+        ]
+        return heading, rows, "No containers are installed."
+
+    def _image_rows(self, width: int) -> tuple:
+        arch_width, size_width = 10, 9
+        name_width = max(1, width - arch_width - size_width - 16)
+        heading = (
+            f"  {'IMAGE':<{name_width}} {'ARCH':<{arch_width}} "
+            f"{'SIZE':>{size_width}} LAYERS"
+        )
+        rows = []
+        for image in self.images:
+            state = (
+                f"{image.layer_count}" if image.complete
+                else f"{image.missing_layers} missing"
+            )
+            rows.append(
+                f"{_fit(image.reference or image.identifier, name_width)} "
+                f"{_fit(image.architecture or '?', arch_width)} "
+                f"{_size(image.size_bytes):>{size_width}} {state}"
+            )
+        return heading, rows, "No cached images."
+
+    def _session_rows(self, width: int) -> tuple:
+        name_width = min(20, max(10, width // 5))
+        heading = f"  {'PID':>8} {'CONTAINER':<{name_width}} {'MODE':<14} COMMAND"
+        rows = []
+        for session in self.sessions:
+            mode = f"{session.kind}, {'detached' if session.detached else 'here'}"
+            command = shlex.join(session.command) or "(login shell)"
+            rows.append(
+                f"{session.pid:>8} {_fit(session.container, name_width)} "
+                f"{_fit(mode, 14)} {command}"
+            )
+        return heading, rows, "No sessions are running."
 
     def _draw(self) -> None:
         """Render the complete interface from current in-memory state."""
@@ -320,78 +691,39 @@ class ContainerManager:
             header.ljust(width),
             self._style(_HEADER_PAIR, curses.A_BOLD),
         )
+        self._draw_tabs(width)
 
-        name_width = min(26, max(14, width // 4))
-        arch_width = 14
-        source_width = max(1, width - name_width - arch_width - 5)
-        columns = (
-            f"  {'NAME':<{name_width}} "
-            f"{'ARCHITECTURE':<{arch_width}} SOURCE"
-        )
-        self._safe_addstr(2, 0, columns, curses.A_UNDERLINE)
+        heading, rows, empty = {
+            "containers": self._container_rows,
+            "images": self._image_rows,
+            "sessions": self._session_rows,
+        }[self.tab](width)
+        self._safe_addstr(2, 0, heading, curses.A_UNDERLINE)
 
         self._keep_selection_visible()
-        rows = self._visible_rows()
-        visible = self.containers[self.top:self.top + rows]
+        visible = rows[self.top:self.top + self._visible_rows()]
         if not visible:
-            self._safe_addstr(3, 2, "No containers are installed.", curses.A_DIM)
-        for offset, container in enumerate(visible):
+            self._safe_addstr(3, 2, empty, curses.A_DIM)
+        for offset, row in enumerate(visible):
             index = self.top + offset
             marker = ">" if index == self.selected else " "
-            architecture = container.architecture or "unknown"
-            source = container.image_reference or "local archive"
-            row = (
-                f"{marker} {_fit(container.name, name_width)} "
-                f"{_fit(architecture, arch_width)} "
-                f"{_fit(source, source_width)}"
-            )
             attribute = 0
             if index == self.selected:
                 attribute = self._style(_SELECTED_PAIR, curses.A_REVERSE)
-            self._safe_addstr(3 + offset, 0, row, attribute, width)
+            self._safe_addstr(3 + offset, 0, f"{marker} {row}", attribute,
+                              width)
 
         status_attribute = self._style(
             _ERROR_PAIR if self.status_is_error else _STATUS_PAIR,
             curses.A_BOLD if self.status_is_error else 0,
         )
         self._safe_addstr(height - 3, 0, f"Status: {self.status}", status_attribute)
-        self._safe_addstr(
-            height - 2,
-            0,
-            "Up/Down: select   Enter/s: shell   i: install   d/x: remove",
-            curses.A_DIM,
-        )
-        self._safe_addstr(
-            height - 1,
-            0,
-            "r: refresh   ?: help   q: quit",
-            curses.A_DIM,
-        )
+        first, second = _FOOTERS[self.tab]
+        self._safe_addstr(height - 2, 0, first, curses.A_DIM)
+        self._safe_addstr(height - 1, 0, second, curses.A_DIM)
         self.screen.refresh()
 
-    def _reload_containers(self, preferred_name: Optional[str] = None) -> None:
-        """Reload inventory and preserve a named or current selection."""
-        if preferred_name is None and self.containers:
-            preferred_name = self.containers[self.selected].name
-
-        # list_containers() returns a deterministic tuple of immutable records.
-        # A list is used internally because selection is index-based.
-        self.containers = list(self.api.list_containers())
-        if preferred_name is not None:
-            for index, container in enumerate(self.containers):
-                if container.name == preferred_name:
-                    self.selected = index
-                    break
-            else:
-                self.selected = min(self.selected, len(self.containers) - 1)
-        self._keep_selection_visible()
-
-    def _selected_container(self) -> Optional[ContainerInfo]:
-        """Return the selected container, if the inventory is non-empty."""
-        if not self.containers:
-            return None
-        self._keep_selection_visible()
-        return self.containers[self.selected]
+    # --- Input ---------------------------------------------------------
 
     def _prompt(self, label: str) -> Optional[str]:
         """Read one line from the footer, returning None when interrupted."""
@@ -406,6 +738,8 @@ class ContainerManager:
             self.screen.clrtoeol()
             self._safe_addstr(y, 0, label, curses.A_BOLD)
             self.screen.refresh()
+            # Typing has no time limit, unlike the polling getch().
+            self.screen.timeout(-1)
             curses.echo()
             try:
                 curses.curs_set(1)
@@ -427,14 +761,19 @@ class ContainerManager:
                 curses.curs_set(0)
             except curses.error:
                 pass
+            self.screen.timeout(_POLL_MS)
 
     def _confirm(self, question: str) -> bool:
         """Ask a conservative yes/no question; only an explicit y confirms."""
         answer = self._prompt(f"{question} [y/N]: ")
         return answer is not None and answer.strip().lower() in ("y", "yes")
 
+    # --- Container actions ---------------------------------------------
+
     def _install_container(self) -> None:
         """Prompt for an install source and optional local container name."""
+        if self._busy():
+            return
         source = self._prompt("Image, URL, or archive path: ")
         if source is None or not source.strip():
             self._set_status("Installation cancelled.")
@@ -447,22 +786,24 @@ class ContainerManager:
             return
         name = name.strip()
 
-        self._set_status(f"Installing {source}...")
-        self._draw()
-        try:
+        def work(cancel):
             # A relative local path should begin with ./ so the API can
             # distinguish it from an OCI image reference.
-            container = self.api.install(source, name=name or None)
-            self._reload_containers(container.name)
+            container = self.api.install(source, name=name or None,
+                                         cancel_event=cancel)
+            return container, self.api.list_containers()
+
+        def done(result):
+            container, containers = result
+            self._set_containers(containers, container.name)
             self._set_status(f"Installed {container.name}.")
-        except ProotDistroError as exc:
-            operation = exc.operation or "install"
-            self._set_status(f"{operation} failed: {exc}", error=True)
-        except KeyboardInterrupt:
-            self._set_status("Installation interrupted after cleanup.", error=True)
+
+        self._begin(f"Installing {source}", work, done)
 
     def _remove_container(self) -> None:
         """Confirm and permanently remove the selected container."""
+        if self._busy():
+            return
         container = self._selected_container()
         if container is None:
             self._set_status("There is no container to remove.", error=True)
@@ -471,17 +812,93 @@ class ContainerManager:
             self._set_status("Removal cancelled.")
             return
 
-        self._set_status(f"Removing {container.name}...")
-        self._draw()
-        try:
-            self.api.remove_container(container.name)
-            self._reload_containers()
+        def work(cancel):
+            self.api.remove_container(container.name, cancel_event=cancel)
+            return self.api.list_containers()
+
+        def done(containers):
+            self._set_containers(containers)
             self._set_status(f"Removed {container.name}.")
-        except ProotDistroError as exc:
-            operation = exc.operation or "remove_container"
-            self._set_status(f"{operation} failed: {exc}", error=True)
-        except KeyboardInterrupt:
-            self._set_status("Removal interrupted after cleanup.", error=True)
+
+        self._begin(f"Removing {container.name}", work, done)
+
+    def _rename_container(self) -> None:
+        """Prompt for a new name for the selected container."""
+        if self._busy():
+            return
+        container = self._selected_container()
+        if container is None:
+            self._set_status("There is no container to rename.", error=True)
+            return
+        new_name = self._prompt(f"New name for {container.name}: ")
+        if new_name is None or not new_name.strip():
+            self._set_status("Renaming cancelled.")
+            return
+        new_name = new_name.strip()
+
+        def work(cancel):
+            renamed = self.api.rename_container(container.name, new_name,
+                                                cancel_event=cancel)
+            return renamed, self.api.list_containers()
+
+        def done(result):
+            renamed, containers = result
+            self._set_containers(containers, renamed.name)
+            self._set_status(f"Renamed {container.name} to {renamed.name}.")
+
+        self._begin(f"Renaming {container.name}", work, done)
+
+    def _backup_container(self) -> None:
+        """Prompt for a host path and back the selected container up there."""
+        if self._busy():
+            return
+        container = self._selected_container()
+        if container is None:
+            self._set_status("There is no container to back up.", error=True)
+            return
+        default = f"{container.name}.tar.gz"
+        answer = self._prompt(f"Back up to (blank = ./{default}): ")
+        if answer is None:
+            self._set_status("Backup cancelled.")
+            return
+        # A Path is always a host path. The suffix picks the compression,
+        # and the API refuses to overwrite an existing file.
+        target = Path(os.path.expanduser(answer.strip() or default))
+
+        def work(cancel):
+            return self.api.backup(container.name, target,
+                                   cancel_event=cancel)
+
+        def done(result):
+            self._set_status(
+                f"Backed up {result.container} to {result.output} "
+                f"({_size(result.size_bytes)})."
+            )
+
+        self._begin(f"Backing up {container.name}", work, done)
+
+    def _reset_container(self) -> None:
+        """Confirm and reinstall the selected container from its image."""
+        if self._busy():
+            return
+        container = self._selected_container()
+        if container is None:
+            self._set_status("There is no container to reset.", error=True)
+            return
+        if not self._confirm(f"Reset {container.name}? Everything changed in "
+                             "it is lost."):
+            self._set_status("Reset cancelled.")
+            return
+
+        def work(cancel):
+            self.api.reset_container(container.name, cancel_event=cancel)
+            return self.api.list_containers()
+
+        def done(containers):
+            self._set_containers(containers, container.name)
+            self._set_status(f"Reset {container.name}.")
+
+        self._begin(f"Resetting {container.name}", work, done)
 
     def _restore_terminal(self) -> Optional[str]:
         """Restore curses after a child shell; return an error message if any."""
@@ -502,6 +919,12 @@ class ContainerManager:
 
     def _launch_shell(self) -> None:
         """Suspend curses and run an interactive login shell in the selection."""
+        if self.operation is not None:
+            # The shell would take the terminal while the other thread
+            # still reports progress for it.
+            self._set_status("Wait for the running operation to finish, or "
+                             "press Esc to cancel it.", error=True)
+            return
         container = self._selected_container()
         if container is None:
             self._set_status("There is no container to open.", error=True)
@@ -527,7 +950,8 @@ class ContainerManager:
             )
 
             # Calling start() without a command starts the container's login
-            # shell. SessionProcess ensures the tracked process tree is reaped.
+            # shell. It runs in this thread: it needs the terminal. The
+            # SessionProcess context reaps the tracked process tree.
             with self.api.start(container.name) as process:
                 returncode = process.wait()
         except ProotDistroError as exc:
@@ -553,18 +977,130 @@ class ContainerManager:
         else:
             self._set_status(f"Shell in {container.name} closed.")
 
+    # --- Image and session actions ---------------------------------------
+
+    def _remove_image(self) -> None:
+        """Confirm and remove the selected cached image."""
+        if self._busy():
+            return
+        image = self._selected_entry()
+        if image is None:
+            self._set_status("There is no image to remove.", error=True)
+            return
+        label = image.reference or image.identifier
+        # Without an architecture, remove_image() takes every variant.
+        what = (
+            f"the cached image {label} ({image.architecture})"
+            if image.architecture else f"every cached variant of {label}"
+        )
+        if not self._confirm(f"Remove {what}?"):
+            self._set_status("Removal cancelled.")
+            return
+
+        def work(cancel):
+            self.api.remove_image(image.identifier,
+                                  architecture=image.architecture,
+                                  cancel_event=cancel)
+            return self.api.list_images()
+
+        def done(images):
+            self._set_images(images)
+            self._set_status(f"Removed {label}. Containers installed from it "
+                             "keep working.")
+
+        self._begin(f"Removing {label}", work, done)
+
+    def _clear_orphans(self) -> None:
+        """Confirm and delete the cached layers no image uses."""
+        if self._busy():
+            return
+        if not self._confirm("Delete the cached layers no image uses?"):
+            self._set_status("Nothing was deleted.")
+            return
+
+        def work(cancel):
+            # orphan=True: clear_cache() with no flag empties the cache.
+            result = self.api.clear_cache(orphan=True, cancel_event=cancel)
+            return result, self.api.list_images()
+
+        def done(outcome):
+            result, images = outcome
+            self._set_images(images)
+            self._set_status(f"Freed {_size(result.bytes_reclaimed)}.")
+
+        self._begin("Deleting orphan layers", work, done)
+
+    def _signal_session(self, signal_name: str) -> None:
+        """Confirm and signal the selected session's process tree."""
+        if self._busy():
+            return
+        session = self._selected_entry()
+        if session is None:
+            self._set_status("There is no session to stop.", error=True)
+            return
+        if not self._confirm(f"Send SIG{signal_name} to session "
+                             f"{session.pid} ({session.container})?"):
+            self._set_status("Nothing was sent.")
+            return
+
+        def work(cancel):
+            # A terminating signal is followed through: the API waits for
+            # the tree to exit and escalates if it does not.
+            result = self.api.kill_session(session.pid,
+                                           signal_name=signal_name,
+                                           cancel_event=cancel)
+            return result, self.api.list_sessions()
+
+        def done(outcome):
+            result, sessions = outcome
+            self._set_sessions(sessions)
+            if result.pids:
+                self._set_status(f"Sent {result.signal} to session "
+                                 f"{session.pid}.")
+            else:
+                self._set_status(f"Session {session.pid} had already ended.")
+
+        self._begin(f"Signalling {session.pid}", work, done)
+
+    def _refresh(self) -> None:
+        """Reload every view in the background."""
+        if self._busy():
+            return
+
+        def work(cancel):
+            return (
+                self.api.list_containers(cancel_event=cancel),
+                self.api.list_images(cancel_event=cancel),
+                self.api.list_sessions(cancel_event=cancel),
+            )
+
+        def done(result):
+            containers, images, sessions = result
+            self._set_containers(containers)
+            self._set_images(images)
+            self._set_sessions(sessions)
+            self._set_status(
+                f"Loaded {len(containers)} container(s), {len(images)} "
+                f"image(s), {len(sessions)} session(s)."
+            )
+
+        self._begin("Loading", work, done)
+
     def _show_help(self) -> None:
         """Display a modal help page and wait for one key press."""
         lines = [
             "PRoot-Distro API container manager",
             "",
+            "Tab, 1, 2, 3   Switch between Containers, Images, Sessions",
             "Up/Down, j/k   Move the selection",
-            "Enter, s       Open an interactive login shell",
-            "i              Install an image, URL, or local archive",
-            "d, x           Permanently remove the selected container",
-            "r              Reload the container inventory",
-            "?              Show this page",
+            "Esc, Ctrl-C    Cancel the running operation",
+            "r              Reload every view",
             "q              Quit",
+            "",
+            "Containers     Enter or s: shell   i: install   n: rename",
+            "               b: back up   R: reset   d or x: remove",
+            "Images         d or x: remove   c: delete orphan layers",
+            "Sessions       t: stop (TERM)   x: kill (KILL)",
             "",
             "Local archive paths should start with ./, ../, or /.",
             "Press any key to return.",
@@ -575,62 +1111,114 @@ class ContainerManager:
             attribute = curses.A_BOLD if y == 0 else 0
             self._safe_addstr(y, 1 if width > 2 else 0, line, attribute)
         self.screen.refresh()
-        self.screen.getch()
+        self.screen.timeout(-1)
+        try:
+            self.screen.getch()
+        finally:
+            self.screen.timeout(_POLL_MS)
 
-    def _move_selection(self, change: int) -> None:
-        """Move the selection by *change* rows and clamp it to the inventory."""
-        if self.containers:
-            self.selected += change
+    # --- The loop --------------------------------------------------------
+
+    def _switch(self, tab: str) -> None:
+        self.tab = tab
+        self._keep_selection_visible()
+
+    def _quit(self) -> bool:
+        """Return False to leave the loop, after cancelling what runs."""
+        if self.operation is None:
+            return False
+        if not self._confirm(f"{self.operation.label} is still running. "
+                             "Cancel it and quit?"):
+            return True
+        self._cancel()
+        self._wait_for_operation()
+        return False
+
+    def _dispatch(self, key: int) -> bool:
+        """Act on one key; return False to quit."""
+        if key in (ord("q"), ord("Q")):
+            return self._quit()
+        if key == _ESCAPE:
+            if not self._cancel():
+                self._set_status("Nothing is running.")
+        elif key in (ord("\t"), curses.KEY_RIGHT):
+            self._switch(_TABS[(_TABS.index(self.tab) + 1) % len(_TABS)])
+        elif key in (curses.KEY_BTAB, curses.KEY_LEFT):
+            self._switch(_TABS[(_TABS.index(self.tab) - 1) % len(_TABS)])
+        elif key in (ord("1"), ord("2"), ord("3")):
+            self._switch(_TABS[key - ord("1")])
+        elif key in (curses.KEY_UP, ord("k"), ord("K")):
+            self._move_selection(-1)
+        elif key in (curses.KEY_DOWN, ord("j"), ord("J")):
+            self._move_selection(1)
+        elif key == curses.KEY_PPAGE:
+            self._move_selection(-self._visible_rows())
+        elif key == curses.KEY_NPAGE:
+            self._move_selection(self._visible_rows())
+        elif key == curses.KEY_HOME:
+            self.selected = 0
             self._keep_selection_visible()
+        elif key == curses.KEY_END and self._entries():
+            self.selected = len(self._entries()) - 1
+            self._keep_selection_visible()
+        elif key == ord("r"):
+            self._refresh()
+        elif key == ord("?"):
+            self._show_help()
+        elif self.tab == "containers":
+            self._container_key(key)
+        elif self.tab == "images":
+            if key in (ord("d"), ord("D"), ord("x"), ord("X")):
+                self._remove_image()
+            elif key in (ord("c"), ord("C")):
+                self._clear_orphans()
+        elif key in (ord("t"), ord("T")):
+            self._signal_session("TERM")
+        elif key in (ord("x"), ord("X")):
+            self._signal_session("KILL")
+        return True
+
+    def _container_key(self, key: int) -> None:
+        if key in (10, 13, curses.KEY_ENTER, ord("s"), ord("S")):
+            self._launch_shell()
+        elif key in (ord("i"), ord("I")):
+            self._install_container()
+        elif key in (ord("d"), ord("D"), ord("x"), ord("X")):
+            self._remove_container()
+        elif key in (ord("n"), ord("N")):
+            self._rename_container()
+        elif key in (ord("b"), ord("B")):
+            self._backup_container()
+        elif key == ord("R"):
+            self._reset_container()
 
     def run(self) -> None:
         """Load state and process keyboard commands until the user quits."""
+        self._refresh()
         try:
-            self._reload_containers()
-            self._set_status(f"Loaded {len(self.containers)} container(s).")
-        except ProotDistroError as exc:
-            operation = exc.operation or "list_containers"
-            self._set_status(f"{operation} failed: {exc}", error=True)
-
-        while True:
-            self._draw()
-            key = self.screen.getch()
-            if key in (ord("q"), ord("Q")):
-                return
-            if key in (curses.KEY_UP, ord("k"), ord("K")):
-                self._move_selection(-1)
-            elif key in (curses.KEY_DOWN, ord("j"), ord("J")):
-                self._move_selection(1)
-            elif key == curses.KEY_PPAGE:
-                self._move_selection(-self._visible_rows())
-            elif key == curses.KEY_NPAGE:
-                self._move_selection(self._visible_rows())
-            elif key == curses.KEY_HOME:
-                self.selected = 0
-                self._keep_selection_visible()
-            elif key == curses.KEY_END and self.containers:
-                self.selected = len(self.containers) - 1
-                self._keep_selection_visible()
-            elif key in (10, 13, curses.KEY_ENTER, ord("s"), ord("S")):
-                self._launch_shell()
-            elif key in (ord("i"), ord("I")):
-                self._install_container()
-            elif key in (ord("d"), ord("D"), ord("x"), ord("X")):
-                self._remove_container()
-            elif key in (ord("r"), ord("R")):
+            while True:
                 try:
-                    self._reload_containers()
-                    self._set_status(
-                        f"Loaded {len(self.containers)} container(s)."
-                    )
-                except ProotDistroError as exc:
-                    operation = exc.operation or "list_containers"
-                    self._set_status(f"{operation} failed: {exc}", error=True)
-            elif key == ord("?"):
-                self._show_help()
-            elif key == curses.KEY_RESIZE:
-                # The next loop iteration redraws from the new dimensions.
-                continue
+                    self._drain()
+                    self._draw()
+                    key = self.screen.getch()
+                except KeyboardInterrupt:
+                    # Ctrl-C reaches this thread only; turn it into a
+                    # cancel of the operation in the other one. With
+                    # nothing running, it quits.
+                    if self._cancel():
+                        continue
+                    raise
+                if key in (-1, curses.KEY_RESIZE):
+                    # No key within _POLL_MS, or a resize: the next loop
+                    # drains the queue and redraws.
+                    continue
+                if not self._dispatch(key):
+                    return
+        finally:
+            if self.operation is not None:
+                # Leaving on an error: still let the worker clean up.
+                self.operation.cancel.set()
+                self._settle()
 
 
 def _curses_main(screen) -> None:

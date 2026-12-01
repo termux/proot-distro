@@ -478,6 +478,8 @@ except KeyboardInterrupt:
     worker.join()
 ```
 
+The interactive sample `samples/container_manager_tui.py` works this way.
+
 ## Registry credentials
 
 The API does not read `PD_DOCKER_AUTH`. Pass credentials explicitly, and

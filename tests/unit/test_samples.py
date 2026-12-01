@@ -6,6 +6,7 @@ import json
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ import pytest
 from proot_distro.api import (
     AlreadyExistsError,
     AuthenticationError,
+    BackupResult,
     BusyError,
     ContainerInfo,
     CredentialRequest,
@@ -29,6 +31,7 @@ from proot_distro.api import (
     SearchHit,
     SearchResult,
     SessionInfo,
+    SessionSignalResult,
     SessionStartupTimeoutError,
 )
 
@@ -205,7 +208,7 @@ def test_container_manager_tui_installs_lists_and_removes(monkeypatch):
             calls.append("list")
             return tuple(items)
 
-        def install(self, source, *, name):
+        def install(self, source, *, name, cancel_event):
             calls.append(("install", source, name))
             container = SimpleNamespace(
                 name=name,
@@ -215,7 +218,7 @@ def test_container_manager_tui_installs_lists_and_removes(monkeypatch):
             items.append(container)
             return container
 
-        def remove_container(self, name):
+        def remove_container(self, name, *, cancel_event):
             calls.append(("remove", name))
             items[:] = [item for item in items if item.name != name]
 
@@ -227,12 +230,16 @@ def test_container_manager_tui_installs_lists_and_removes(monkeypatch):
 
     answers = iter(("debian:stable", "second"))
     monkeypatch.setattr(manager, "_prompt", lambda label: next(answers))
+    # Operations run in a background thread; _settle() waits for one and
+    # applies its outcome, as the main loop would.
     manager._install_container()
+    manager._settle()
     assert [item.name for item in manager.containers] == ["first", "second"]
     assert manager.containers[manager.selected].name == "second"
 
     monkeypatch.setattr(manager, "_confirm", lambda question: True)
     manager._remove_container()
+    manager._settle()
     assert [item.name for item in manager.containers] == ["first"]
     assert ("install", "debian:stable", "second") in calls
     assert ("remove", "second") in calls
@@ -2353,3 +2360,436 @@ def test_throwaway_reports_a_folder_it_could_not_delete(
     finally:
         for root in removed:
             really_remove(root)
+
+
+class _Screen:
+    """A curses window stand-in: records what is drawn, scripts getch()."""
+
+    def __init__(self, keys=(), height=24, width=80):
+        self.keys = list(keys)
+        self.size = (height, width)
+        self.drawn = []
+
+    def keypad(self, enabled):
+        pass
+
+    def timeout(self, value):
+        pass
+
+    def getmaxyx(self):
+        return self.size
+
+    def erase(self):
+        self.drawn = []
+
+    def clear(self):
+        self.drawn = []
+
+    def refresh(self):
+        pass
+
+    def move(self, y, x):
+        pass
+
+    def clrtoeol(self):
+        pass
+
+    def addstr(self, y, x, text, attribute=0):
+        self.drawn.append((y, x, text))
+
+    def getch(self):
+        if not self.keys:
+            time.sleep(0.01)
+            return -1
+        key = self.keys.pop(0)
+        if callable(key):
+            key = key()
+        if isinstance(key, BaseException):
+            raise key
+        return key
+
+    def rows(self):
+        lines = {}
+        for y, x, text in sorted(self.drawn):
+            lines[y] = lines.get(y, "").ljust(x) + text
+        return lines
+
+
+def _tui(monkeypatch, api, screen=None):
+    module = _load("container_manager_tui")
+    monkeypatch.setattr(module.curses, "has_colors", lambda: False)
+    monkeypatch.setattr(module.curses, "curs_set", lambda value: None)
+    for name in ("echo", "noecho"):
+        monkeypatch.setattr(module.curses, name, lambda: None)
+    manager = module.ContainerManager(screen or _Screen(), _Checked(api))
+    return module, manager
+
+
+class _Gate:
+    """Lets a fake API call wait until the test (or a cancel) opens it."""
+
+    def __init__(self):
+        self.opened = threading.Event()
+        self.entered = threading.Event()
+        self.threads = []
+
+    def wait(self, cancel_event=None):
+        self.threads.append(threading.current_thread())
+        self.entered.set()
+        for _ in range(1000):
+            if self.opened.is_set():
+                return
+            if cancel_event is not None and cancel_event.is_set():
+                raise OperationCancelledError("stopped", operation="install")
+            time.sleep(0.01)
+        raise AssertionError("the gate was never opened")
+
+
+def _tui_api(gate=None, calls=None, containers=None, images=(), sessions=()):
+    calls = calls if calls is not None else []
+    containers = containers if containers is not None else [
+        ContainerInfo("box", "alpine:3.21", "x86_64", "sha256:" + "1" * 64),
+    ]
+
+    class Api:
+        def list_containers(self, cancel_event=None):
+            if gate is not None and cancel_event is not None:
+                gate.wait(cancel_event)
+            return tuple(containers)
+
+        def list_images(self, cancel_event=None):
+            return tuple(images)
+
+        def list_sessions(self, cancel_event=None):
+            return tuple(sessions)
+
+        def install(self, source, *, name, cancel_event):
+            if gate is not None:
+                gate.wait(cancel_event)
+            calls.append(("install", source, name))
+            container = ContainerInfo(name or "derived", source, None, None)
+            containers.append(container)
+            return container
+
+        def rename_container(self, old, new, *, cancel_event):
+            calls.append(("rename", old, new))
+            containers[:] = [
+                ContainerInfo(new, c.image_reference, c.architecture,
+                              c.image_id) if c.name == old else c
+                for c in containers
+            ]
+            return containers[0]
+
+        def backup(self, name, output, *, cancel_event):
+            calls.append(("backup", name, output))
+            return BackupResult(name, str(output), "gzip", 2048)
+
+        def reset_container(self, name, *, cancel_event):
+            calls.append(("reset", name))
+
+        def remove_image(self, identifier, *, architecture, cancel_event):
+            calls.append(("remove_image", identifier, architecture))
+            return SimpleNamespace(removed=())
+
+        def clear_cache(self, *, orphan, cancel_event):
+            calls.append(("clear_cache", orphan))
+            return SimpleNamespace(bytes_reclaimed=4096)
+
+        def kill_session(self, target, *, signal_name, cancel_event):
+            calls.append(("kill_session", target, signal_name))
+            return SessionSignalResult(str(target), f"SIG{signal_name}",
+                                       (target,))
+    return Api()
+
+
+def test_tui_runs_operations_in_a_background_thread(monkeypatch):
+    gate = _Gate()
+    calls = []
+    _module, manager = _tui(monkeypatch, _tui_api(gate, calls))
+    answers = iter(("alpine:3.21", "second"))
+    monkeypatch.setattr(manager, "_prompt", lambda label: next(answers))
+
+    manager._install_container()
+
+    # install() has not returned, yet the interface is free: it draws and
+    # moves the selection while the operation waits.
+    assert gate.entered.wait(10)
+    assert manager.operation is not None
+    assert gate.threads[0] is not threading.main_thread()
+    manager._dispatch(manager_key("KEY_DOWN"))
+    manager._draw()
+    # A second operation is refused, not queued.
+    monkeypatch.setattr(manager, "_prompt", lambda label: pytest.fail(
+        "asked for input while busy"))
+    manager._install_container()
+    assert manager.status.startswith("Busy: Installing alpine:3.21.")
+
+    gate.opened.set()
+    manager._settle()
+    assert manager.operation is None
+    assert calls == [("install", "alpine:3.21", "second")]
+    assert [c.name for c in manager.containers] == ["box", "second"]
+    assert manager.containers[manager.selected].name == "second"
+    assert manager.status == "Installed second."
+
+
+def manager_key(name):
+    import curses
+    return getattr(curses, name)
+
+
+@pytest.mark.parametrize("key", [27, KeyboardInterrupt()])
+def test_tui_esc_or_ctrl_c_cancels_the_running_operation(monkeypatch, key):
+    gate = _Gate()
+    screen = _Screen()
+    module, manager = _tui(monkeypatch, _tui_api(gate), screen)
+
+    def cancel_once_started():
+        assert gate.entered.wait(10)
+        return key
+
+    # The first poll cancels the loading run() starts; when the operation
+    # has ended, q quits -- with nothing running, without asking.
+    screen.keys = [cancel_once_started] + [
+        lambda: -1 if manager.operation is not None else ord("q")
+    ] * 500
+    manager.run()
+
+    assert manager.operation is None
+    assert manager.status == "Loading: cancelled."
+    assert manager.status_is_error
+
+
+def test_tui_ctrl_c_quits_when_nothing_runs(monkeypatch):
+    screen = _Screen()
+    _module, manager = _tui(monkeypatch, _tui_api(), screen)
+    screen.keys = [
+        lambda: -1 if manager.operation is not None else KeyboardInterrupt()
+    ] * 500
+
+    with pytest.raises(KeyboardInterrupt):
+        manager.run()
+    assert manager.containers and manager.operation is None
+
+
+def test_tui_quitting_while_busy_cancels_and_waits(monkeypatch):
+    gate = _Gate()
+    _module, manager = _tui(monkeypatch, _tui_api(gate))
+    monkeypatch.setattr(manager, "_confirm", lambda question: True)
+    manager._refresh()
+    assert gate.entered.wait(10)
+
+    assert manager._dispatch(ord("q")) is False
+
+    assert manager.operation is None
+    assert manager.status == "Loading: cancelled."
+
+
+def test_tui_declining_to_quit_keeps_the_operation(monkeypatch):
+    gate = _Gate()
+    _module, manager = _tui(monkeypatch, _tui_api(gate))
+    monkeypatch.setattr(manager, "_confirm", lambda question: False)
+    manager._refresh()
+    assert gate.entered.wait(10)
+
+    assert manager._dispatch(ord("q")) is True
+    assert manager.operation is not None and not manager.operation.cancel.is_set()
+    gate.opened.set()
+    manager._settle()
+
+
+def test_tui_shows_images_and_sessions_cleanly(monkeypatch):
+    screen = _Screen(width=80)
+    images = [_image(reference=HOSTILE, architecture=HOSTILE),
+              _image(reference="partial:1", missing_layers=2)]
+    sessions = [SessionInfo(77, "box", "login", ("sh", "-c", HOSTILE),
+                            "root", 1.0, False, False, True)]
+    _module, manager = _tui(monkeypatch, _tui_api(images=images,
+                                                  sessions=sessions), screen)
+    manager._refresh()
+    manager._settle()
+
+    for key, expected in ((ord("2"), "partial:1"), (ord("3"), "      77 box")):
+        manager._dispatch(key)
+        manager._draw()
+        rows = screen.rows()
+        found = [row for row in rows.values() if expected in row]
+        assert found, rows
+        if key == ord("2"):
+            assert found[0].endswith("2 missing")
+        for y, x, text in screen.drawn:
+            assert text.isprintable(), (y, text)
+            assert x + sum(map(_load_tui_width, text)) <= 80, (y, text)
+        _assert_cleaned("\n".join(rows.values()))
+
+
+def _load_tui_width(char):
+    import unicodedata
+    if unicodedata.category(char) in ("Mn", "Me"):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def test_tui_switches_views_with_tab_numbers_and_arrows(monkeypatch):
+    _module, manager = _tui(monkeypatch, _tui_api())
+
+    manager._dispatch(ord("\t"))
+    assert manager.tab == "images"
+    manager._dispatch(manager_key("KEY_LEFT"))
+    assert manager.tab == "containers"
+    manager._dispatch(manager_key("KEY_BTAB"))
+    assert manager.tab == "sessions"
+    manager._dispatch(ord("1"))
+    assert manager.tab == "containers"
+
+
+def test_tui_container_actions(monkeypatch, tmp_path):
+    calls = []
+    _module, manager = _tui(monkeypatch, _tui_api(calls=calls))
+    manager._reload_containers()
+    monkeypatch.setattr(manager, "_confirm", lambda question: True)
+
+    monkeypatch.setattr(manager, "_prompt", lambda label: "renamed")
+    manager._dispatch(ord("n"))
+    manager._settle()
+    assert calls[-1] == ("rename", "box", "renamed")
+    assert manager.containers[manager.selected].name == "renamed"
+    assert manager.status == "Renamed box to renamed."
+
+    target = tmp_path / "copy.tar.gz"
+    monkeypatch.setattr(manager, "_prompt", lambda label: str(target))
+    manager._dispatch(ord("b"))
+    manager._settle()
+    assert calls[-1] == ("backup", "renamed", target)
+    assert manager.status == f"Backed up renamed to {target} (2.0 KiB)."
+
+    manager._dispatch(ord("R"))
+    manager._settle()
+    assert calls[-1] == ("reset", "renamed")
+    # r stays refresh: only R, with a confirmation, resets.
+    manager._dispatch(ord("r"))
+    manager._settle()
+    assert calls[-1] == ("reset", "renamed")
+
+
+def test_tui_backup_defaults_to_a_file_named_after_the_container(
+    monkeypatch,
+):
+    calls = []
+    _module, manager = _tui(monkeypatch, _tui_api(calls=calls))
+    manager._reload_containers()
+    monkeypatch.setattr(manager, "_prompt", lambda label: "")
+
+    manager._dispatch(ord("b"))
+    manager._settle()
+
+    assert calls[-1] == ("backup", "box", Path("box.tar.gz"))
+
+
+def test_tui_image_and_session_actions(monkeypatch):
+    calls = []
+    images = [_image(reference="old:1")]
+    sessions = [SessionInfo(77, "box", "login", (), "root", 1.0,
+                            False, False, True)]
+    _module, manager = _tui(monkeypatch, _tui_api(
+        calls=calls, images=images, sessions=sessions,
+    ))
+    manager._refresh()
+    manager._settle()
+    questions = []
+    monkeypatch.setattr(manager, "_confirm",
+                        lambda question: questions.append(question) or True)
+
+    manager._dispatch(ord("2"))
+    manager._dispatch(ord("d"))
+    manager._settle()
+    manager._dispatch(ord("c"))
+    manager._settle()
+    assert manager.status == "Freed 4.0 KiB."
+    manager._dispatch(ord("3"))
+    manager._dispatch(ord("t"))
+    manager._settle()
+    manager._dispatch(ord("x"))
+    manager._settle()
+
+    assert calls == [
+        ("remove_image", "old:1", "x86_64"),
+        ("clear_cache", True),
+        ("kill_session", 77, "TERM"),
+        ("kill_session", 77, "KILL"),
+    ]
+    assert questions[0] == "Remove the cached image old:1 (x86_64)?"
+    assert questions[2] == "Send SIGTERM to session 77 (box)?"
+
+
+def test_tui_reports_failed_operations_without_stopping(monkeypatch):
+    _module, manager = _tui(monkeypatch, _tui_api())
+    manager._reload_containers()
+    monkeypatch.setattr(manager, "_confirm", lambda question: True)
+
+    def refuse(*_args, **_kwargs):
+        raise NotFoundError("no such container", operation="reset_container")
+
+    def crash(*_args, **_kwargs):
+        raise TypeError("a bug")
+
+    monkeypatch.setattr(manager.api._fake, "reset_container", refuse)
+    manager._dispatch(ord("R"))
+    manager._settle()
+    assert manager.status == "reset_container failed: no such container"
+    assert manager.status_is_error
+
+    monkeypatch.setattr(manager.api._fake, "reset_container", crash)
+    manager._dispatch(ord("R"))
+    manager._settle()
+    assert manager.status == "Resetting box failed: TypeError: a bug"
+    assert manager.operation is None
+
+
+def test_tui_draws_progress_while_busy(monkeypatch):
+    gate = _Gate()
+    screen = _Screen()
+    _module, manager = _tui(monkeypatch, _tui_api(gate), screen)
+    manager._refresh()
+    assert gate.entered.wait(10)
+    manager._handle_event(OperationEvent(
+        "install", EventKind.PROGRESS, "layer", 5, 10, "B", "download",
+    ))
+
+    tabs = screen.rows()[1]
+    assert " 1:Containers " in tabs
+    assert "Loading [#####-----] 50%  Esc: cancel" in tabs
+    assert screen.rows()[21].startswith("Status: download 5/10 B: layer")
+    gate.opened.set()
+    manager._settle()
+
+
+def test_tui_will_not_open_a_shell_while_busy(monkeypatch):
+    gate = _Gate()
+    _module, manager = _tui(monkeypatch, _tui_api(gate))
+    manager._reload_containers()
+    manager._refresh()
+    assert gate.entered.wait(10)
+
+    manager._launch_shell()
+
+    assert manager.status.startswith("Wait for the running operation")
+    gate.opened.set()
+    manager._settle()
+
+
+def test_tui_survives_a_result_it_cannot_show(monkeypatch):
+    _module, manager = _tui(monkeypatch, _tui_api())
+    manager._reload_containers()
+    monkeypatch.setattr(manager, "_prompt", lambda label: "renamed")
+    # A result without the fields the display needs.
+    monkeypatch.setattr(manager.api._fake, "rename_container",
+                        lambda old, new, *, cancel_event: None)
+
+    manager._dispatch(ord("n"))
+    manager._settle()
+
+    assert manager.status.startswith(
+        "Renaming box: cannot show the result: AttributeError:"
+    )
+    assert manager.operation is None

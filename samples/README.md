@@ -62,7 +62,7 @@ inline comments before adapting them for an application.
 | `storage_janitor.py` | Joining image and container records by `image_id`, a dry run by default, removing unused cached images and orphan layers, and carrying on past a busy image. |
 | `snapshots.py` | Dated backups to paths with checksums and rotation, verified rollback with confirmation, and a guard that snapshots, runs a risky command, and rolls back when it fails. |
 | `throwaway_container.py` | A `docker run --rm` equivalent: separate storage with `RuntimeConfig` (temporary, or kept with `--store`), `run` or `start`, copying files in and out, and cleanup that holds after failures, Ctrl-C and killed runs. |
-| `container_manager_tui.py` | A complete interactive terminal interface for listing, installing, removing, and opening shells in containers. |
+| `container_manager_tui.py` | A complete interactive terminal interface: views of containers, images, and sessions; installing, renaming, backing up, resetting, and removing containers; opening shells; removing images; stopping sessions. Operations run in a background thread with progress and cancellation. |
 
 The TUI sample uses Python's standard-library `curses` module and has no extra
 package dependencies. It needs a real interactive terminal (a TTY); it will
@@ -72,9 +72,12 @@ not work with piped input or output. Start it in a Linux or Termux terminal:
 python samples/container_manager_tui.py
 ```
 
-Press `?` inside the interface to see its controls. Removal always requires
-confirmation. The interface restores normal terminal settings while a guest
-shell is running and redraws itself when that shell exits.
+Press `?` inside the interface to see its controls, and Tab or 1, 2, 3 to
+switch views. Everything destructive asks for confirmation first. Operations
+run in the background, so the screen stays responsive and shows progress;
+Esc or Ctrl-C cancels the running one. The interface restores normal terminal
+settings while a guest shell is running and redraws itself when that shell
+exits.
 
 Every script that accepts arguments has built-in help. For example:
 

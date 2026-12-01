@@ -15,11 +15,13 @@ import io
 import json
 import os
 import re
+import select
 import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -783,3 +785,123 @@ def test_throwaway_context_stops_sessions_before_removing(
 
     assert not root.exists()
     assert temporary_roots() == []
+
+
+# Runs the TUI sample's real main() and logs every frame it draws, read
+# back from curses (not from the bytes written: curses redraws only what
+# changed, so text on the wire comes in pieces).
+_TUI_HARNESS = r"""
+import importlib.util
+import json
+import sys
+
+sample, log_path = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("tui_sample", sample)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+log = open(log_path, "a")
+draw = module.ContainerManager._draw
+
+
+def recording_draw(self):
+    draw(self)
+    height, width = self.screen.getmaxyx()
+    log.write(json.dumps([
+        self.screen.instr(y, 0, width).decode("utf-8", "replace").rstrip()
+        for y in range(height)
+    ]) + "\n")
+    log.flush()
+
+
+module.ContainerManager._draw = recording_draw
+status = module.main()
+log.write(json.dumps({"exit": status}) + "\n")
+log.flush()
+raise SystemExit(status)
+"""
+
+
+class _Pty:
+    """The TUI sample under a pseudo-terminal, typed at and watched."""
+
+    def __init__(self, tmp_path):
+        self.log = tmp_path / "frames.jsonl"
+        self.log.touch()
+        self.master, slave = os.openpty()
+        env = dict(os.environ, TERM="xterm", LINES="24", COLUMNS="100")
+        try:
+            self.child = subprocess.Popen(
+                [sys.executable, "-c", _TUI_HARNESS,
+                 str(SAMPLES / "container_manager_tui.py"), str(self.log)],
+                stdin=slave, stdout=slave, stderr=slave, env=env,
+                cwd=str(tmp_path),
+            )
+        finally:
+            os.close(slave)
+        self.written = bytearray()
+
+    def _read_terminal(self):
+        while select.select([self.master], [], [], 0)[0]:
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            self.written += chunk
+
+    def records(self):
+        return [json.loads(line) for line in
+                self.log.read_text().splitlines() if line]
+
+    def wait_for(self, test, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._read_terminal()
+            for record in reversed(self.records()):
+                if isinstance(record, dict):
+                    if test(record):
+                        return record
+                    break
+                if test(record):
+                    return record
+            time.sleep(0.05)
+        tail = self.records()[-1:] or [bytes(self.written[-2000:])]
+        pytest.fail(f"the TUI never got there; last frame: {tail}")
+
+    def type(self, keys):
+        os.write(self.master, keys)
+
+    def close(self):
+        if self.child.poll() is None:
+            self.child.kill()
+        self.child.wait()
+        self._read_terminal()
+        os.close(self.master)
+
+
+def test_container_manager_tui_shows_its_views_and_quits(tmp_path, builders):
+    builders.make_container("e2e-pty")
+    tui = _Pty(tmp_path)
+    try:
+        first = tui.wait_for(lambda frame: isinstance(frame, dict) or any(
+            row.startswith("Status: Loaded 1 container(s)")
+            for row in frame))
+        if isinstance(first, dict):
+            pytest.skip(f"no usable terminal: {bytes(tui.written)[-300:]!r}")
+        assert any(row.startswith("> e2e-pty ") for row in first)
+
+        tui.type(b"3")
+        tui.wait_for(lambda frame: isinstance(frame, list)
+                     and frame[3] == "  No sessions are running.")
+        tui.type(b"2")
+        tui.wait_for(lambda frame: isinstance(frame, list)
+                     and frame[3] == "  No cached images.")
+        tui.type(b"q")
+        assert tui.wait_for(lambda record: isinstance(record, dict)) == {
+            "exit": 0,
+        }
+        assert tui.child.wait(timeout=30) == 0
+    finally:
+        tui.close()
+    assert b"Traceback" not in tui.written

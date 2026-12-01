@@ -4,7 +4,9 @@ API.md's "Threads" section promises what these tests check: a call
 works from any thread and runs its callbacks in that thread, one
 ProotDistro object can serve several threads at once, Ctrl-C reaches
 only the main thread, and cancel_event is what stops a call running
-elsewhere.
+elsewhere. The interactive sample (container_manager_tui.py) relies on
+all of it: its operations run in a background thread while the main
+thread keeps the screen alive.
 """
 
 import signal
