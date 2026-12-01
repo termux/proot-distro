@@ -1812,7 +1812,8 @@ class ProotDistro:
             AuthenticationError: The registry refused the credentials.
             NetworkError: The registry or URL could not be reached.
             IntegrityError: Downloaded or archived content failed validation.
-            BusyError: The container name is locked by another operation.
+            BusyError: The container name is locked by another operation,
+                or the cache is being cleaned (``clear_cache`` with a flag).
             OperationCancelledError: Cancelled before completion.
             OperationError: Any other failure.
         """
@@ -1953,7 +1954,8 @@ class ProotDistro:
                 credentials have no ``registry``.
             NotFoundError: The container does not exist.
             UnsupportedOperationError: It was not installed from an OCI image.
-            BusyError: The container is locked by another operation or session.
+            BusyError: The container is locked by another operation or
+                session, or the cache is being cleaned.
             AlreadyExistsError: Something took the name while the new
                 container was being built.
             AuthenticationError: The registry refused the credentials.
@@ -2274,7 +2276,8 @@ class ProotDistro:
             NetworkError: A registry could not be reached.
             IntegrityError: A base image, or the image ``install_as``
                 installs, failed validation.
-            BusyError: The image is locked by another operation.
+            BusyError: The image is locked by another operation, or the
+                cache is being cleaned (``clear_cache`` with a flag).
             OperationCancelledError: Cancelled before completion.
             OperationError: Any other failure.
         """
@@ -2453,7 +2456,8 @@ class ProotDistro:
             NotFoundError: The image is not cached.
             AuthenticationError: The registry refused the credentials.
             NetworkError: The registry could not be reached.
-            BusyError: The image is locked by another operation.
+            BusyError: The image is locked by another operation, or the
+                cache is being cleaned (``clear_cache`` with a flag).
             IntegrityError: The cached image is damaged, or the registry
                 answered the upload with a digest that is not the
                 manifest's.
@@ -2522,7 +2526,8 @@ class ProotDistro:
         Raises:
             InvalidArgumentError: An argument is malformed.
             NotFoundError: No cached image matches.
-            BusyError: The image is locked by another operation.
+            BusyError: The image is locked by another operation, or the
+                cache is being cleaned (``clear_cache`` with a flag).
             OperationCancelledError: Cancelled before completion.
             OperationError: Any other failure.
         """
@@ -2581,8 +2586,9 @@ class ProotDistro:
 
         Raises:
             InvalidArgumentError: A flag is not a boolean.
-            BusyError: With ``orphan`` or ``build_cache``, a build or install
-                is running; nothing was deleted.
+            BusyError: With ``orphan`` or ``build_cache``, a build, install,
+                push or image removal is using the cache, for this storage
+                or another one sharing its cache folder; nothing was deleted.
             OperationCancelledError: Cancelled before completion.
             OperationError: Any other failure.
         """

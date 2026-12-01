@@ -44,7 +44,7 @@ import urllib.error
 import urllib.parse
 
 from proot_distro.arch import get_device_cpu_arch, normalize_arch
-from proot_distro.locking import BuildLock
+from proot_distro.locking import BuildLock, CacheLock
 from proot_distro.operation_errors import IntegrityFailure
 from proot_distro.message import (
     log_info, quote_error, quote_path,
@@ -143,7 +143,9 @@ def push_image(
         raise PushValidationFailure("allow_insecure must be a boolean.")
 
     lock = BuildLock(image_ref, target_arch, command="push")
-    with operation_lock(lock):
+    # The cache lock shared: the blobs being uploaded must stay put.
+    with operation_lock(lock), operation_lock(
+            CacheLock(exclusive=False, command="push")):
         record = image_cache_entry(image_ref, target_arch)
         if record is None:
             raise ImageNotFoundFailure(image_ref, target_arch)

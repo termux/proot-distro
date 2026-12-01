@@ -1462,8 +1462,9 @@ Aliases: clear, cl
 Remove every entry from `$BASE_CACHE_DIR` — registry-pulled and
 build-produced layer blobs (`oci_layers/`), resolved single-arch
 manifests (`oci_manifests/`), and the build cache index
-(`build_cache_index.json`) all go in one pass. Disk space freed is
-reported after the operation in human-readable units.
+(`build_cache_index.json`) all go in one pass. Only the cache's lock
+files (`locks/`) stay. Disk space freed is reported after the operation
+in human-readable units.
 
 | Option | Description |
 |---|---|
@@ -1525,10 +1526,12 @@ copy that holds no layers, the same reasoning
 [`remove --image`](#remove--delete-a-container) already applies.
 
 Two things make the sweep safe rather than merely convenient. It
-**refuses to run** while another `proot-distro` command holds an
-exclusive lock — a build in progress has layers on disk that nothing
-references yet, and from the outside those are indistinguishable from
-orphans. And a manifest entry or a build index it **cannot parse**
+**refuses to run** while another `proot-distro` command is using the
+cache — a build, an install, a push or an image removal, also one that
+works with another data folder sharing this cache — and none of them can
+start until the sweep is done. A build in progress has layers on disk
+that nothing references yet, and from the outside those are
+indistinguishable from orphans. And a manifest entry or a build index it **cannot parse**
 aborts the sweep with nothing deleted, because an unreadable reference
 is not an absent one.
 
@@ -1679,6 +1682,11 @@ All paths below are relative to `$RUNTIME_DIR` unless noted; cache
 paths sit under `$BASE_CACHE_DIR` (`$RUNTIME_DIR/cache` on Termux,
 `$XDG_CACHE_HOME/proot-distro/` elsewhere).
 
+Several data folders may share one cache folder, for example two
+values of `XDG_DATA_HOME` with the same `XDG_CACHE_HOME`. The cache keeps
+its own locks, so commands working with any of them still see each
+other.
+
 | Path | Contents |
 |---|---|
 | `containers/<name>/rootfs/` | Container root filesystem |
@@ -1686,12 +1694,13 @@ paths sit under `$BASE_CACHE_DIR` (`$RUNTIME_DIR/cache` on Termux,
 | `containers/<name>/manifest.json` | Image reference, arch, full OCI manifest, full image config |
 | `containers/<name>/rootfs/.l2s/` | Proot link2symlink (l2s) backing store (created on first login) |
 | `locks/<name>.lock` | Per-container POSIX flock (shared for `login`/`run`, exclusive for `install`/`remove`/…) |
-| `locks/build/<sha256-prefix>.lock` | `BuildLock` keyed on `(image_ref, arch)` for `build` and `push` |
 | `sessions/<pid>.json` | Active-session registry entry for `ps`; holds an inherited `flock` for the session lifetime and is pruned when the session ends |
 | `build-tmp/pd-build-<pid>-<start>.<random>/` | Work-in-progress files of a running `build`; locked while it runs, removed when it ends, or by the next `build` or `clear-cache` if it was killed |
 | `$BASE_CACHE_DIR/oci_layers/` | Cached OCI layer blobs (registry pulls **and** `build` outputs) |
 | `$BASE_CACHE_DIR/oci_manifests/` | Cached resolved single-arch manifests (registry pulls **and** `build -t` tags), each recording the image reference and architecture it was cached for — this is what `list --image` inventories |
 | `$BASE_CACHE_DIR/build_cache_index.json` | `build` cache index: recipe-hash → layer-digest |
+| `$BASE_CACHE_DIR/locks/build/<sha256-prefix>.lock` | Lock keyed on `(image_ref, arch)` for `build`, `push` and `remove --image` |
+| `$BASE_CACHE_DIR/locks/cache.lock` | Lock on the whole cache: shared by `install`, `reset`, `build`, `push` and `remove --image`, exclusive for `clear-cache --orphan` and `--build-cache` |
 | `installed-rootfs/<name>/` | **Legacy** layout; auto-migrated by `login`. |
 
 ---

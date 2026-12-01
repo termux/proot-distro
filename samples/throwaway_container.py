@@ -42,10 +42,10 @@ temporary folder is touched. ``--store DIR`` keeps a storage of its own in
 DIR instead: the image cache survives between runs, and only the container
 is thrown away. Your normal containers are never involved.
 
-Why not install into the normal storage, or share its image cache? A
-cache is protected by locks that live in its runtime folder. Two runtime
-folders sharing one cache would not see each other's locks, so one could
-clear the cache under the other's install.
+A storage could also share the normal image cache, which keeps its own
+locks so that both sides see each other's work (see "Separate storage" in
+API.md); this sample keeps a cache of its own so that a run leaves
+nothing behind in yours.
 
 A run that is killed (SIGKILL, a power cut) cannot clean up. In a
 temporary storage the folder stays in the temporary directory; with

@@ -555,6 +555,19 @@ differ, neither may be a filesystem root, and the runtime folder may not be
 inside the cache folder. Each `ProotDistro` keeps its own configuration, so
 one Python process can use several independent setups.
 
+Several configurations may share one cache folder, so that each image is
+downloaded only once for several sets of containers:
+
+```python
+shared = RuntimeConfig.default().cache_dir
+tests = ProotDistro(RuntimeConfig("./test-state", shared))
+```
+
+The locks that protect a cache live in the cache folder, so commands that
+use different configurations still see each other's work. For example,
+`clear_cache(orphan=True)` raises `BusyError` while a build or an install
+runs for any configuration that shares its cache.
+
 ## Errors
 
 | Exception | Meaning |

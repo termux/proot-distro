@@ -323,3 +323,44 @@ def test_is_planted_recognises_every_spelling():
                  errno.EINVAL, errno.ENXIO):
         assert locking._is_planted(OSError(code, "x")) is True
     assert locking._is_planted(OSError(errno.EROFS, "x")) is False
+
+
+# --- the download cache's own locks ----------------------------------------
+#
+# BuildLock and CacheLock live under BASE_CACHE_DIR/locks. On Termux that
+# is RUNTIME_DIR/cache/locks, and `cache` is one more name a guest can
+# leave behind as a symlink: taking a lock there must not create
+# anything through it. Run through API workers whose storage has that
+# Termux shape -- the cache inside the runtime folder.
+
+def _termux_shaped(tmp_path):
+    from proot_distro.api import ProotDistro, RuntimeConfig
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(str(outside), str(runtime / "cache"))
+    return ProotDistro(RuntimeConfig(runtime, runtime / "cache")), runtime, \
+        outside
+
+
+def test_a_planted_cache_link_takes_no_cache_lock_through_it(tmp_path):
+    pd, runtime, outside = _termux_shaped(tmp_path)
+
+    pd.clear_cache(orphan=True)
+
+    assert os.listdir(str(outside)) == []
+    assert not os.path.islink(str(runtime / "cache"))
+    assert os.path.isfile(str(runtime / "cache" / "locks" / "cache.lock"))
+
+
+def test_an_install_takes_its_cache_lock_inside_the_cache(tmp_path, builders):
+    pd, runtime, outside = _termux_shaped(tmp_path)
+    archive = tmp_path / "rootfs.tar"
+    builders.make_tar(str(archive), builders.rootfs_members())
+
+    assert pd.install(archive, name="box").name == "box"
+
+    assert os.listdir(str(outside)) == []
+    assert os.path.isfile(str(runtime / "cache" / "locks" / "cache.lock"))

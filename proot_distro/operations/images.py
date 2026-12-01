@@ -36,7 +36,7 @@ from proot_distro.helpers.docker import (
     parse_image_ref,
     with_explicit_tag,
 )
-from proot_distro.locking import BuildLock
+from proot_distro.locking import BuildLock, CacheLock
 from proot_distro.message import quote_error, quote_path
 from proot_distro.operation_errors import OperationFailure
 from proot_distro.operations.context import OperationContext
@@ -94,6 +94,10 @@ def remove_image(
     with ExitStack() as locks:
         for lock in _image_locks(identifier, targets):
             locks.enter_context(operation_lock(lock))
+        # Shared: removal deletes blobs too, and a cache sweep working out
+        # what is referenced must not run while it does (locking.py).
+        locks.enter_context(operation_lock(
+            CacheLock(exclusive=False, command="remove")))
         reclaimed, dependents = _delete_images(targets, context)
     return ImageRemoval(removed, reclaimed, tuple(dependents))
 

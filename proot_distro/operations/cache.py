@@ -20,7 +20,10 @@
 
 # Architecture: Shared cache-cleanup service with three deletion targets.
 #
-#   default        — the entire download cache directory contents.
+#   default        — the entire download cache directory contents, but
+#                    for the cache's own lock directory (locks/): a lock
+#                    file deleted while a build holds it lets the next
+#                    build make a new one beside it and run concurrently.
 #                    Failures on individual entries are reported but do
 #                    not abort the operation, so partial caches are
 #                    still cleaned as much as possible.
@@ -53,13 +56,20 @@
 #
 # Two properties make the sweep safe to advertise as "only garbage":
 #
-#   - it refuses to run while another command holds an exclusive lock.
-#     A build in progress has written its COPY/ADD layers into the cache
-#     but records them nowhere until the final manifest is stored, so
-#     from the outside they are indistinguishable from orphans. Under
-#     --build-cache the same refusal covers a sharper case: the steps
-#     that build has already recorded name blobs the finished image
-#     will list, and dropping the index unpins them mid-flight;
+#   - it refuses to run while another command is using the cache, and
+#     keeps any from starting until it is done: it holds the cache's
+#     CacheLock exclusively, which every install, build, push and image
+#     removal holds shared (locking.py). A build in progress has written
+#     its COPY/ADD layers into the cache but records them nowhere until
+#     the final manifest is stored, and an install from an OCI archive
+#     caches layers no manifest ever names, so from the outside they are
+#     indistinguishable from orphans. Under --build-cache the same
+#     refusal covers a sharper case: the steps that build has already
+#     recorded name blobs the finished image will list, and dropping the
+#     index unpins them mid-flight. The lock lives in the cache, so it
+#     holds across every runtime directory that shares the cache; on top
+#     of it, busy_locks() still refuses while a command of an older
+#     version, which does not take it, holds an exclusive lock;
 #   - a reference source it cannot parse aborts the whole sweep. An
 #     unreadable reference is not an absent reference, and treating it
 #     as one deletes the layers of an image the user still has. That
@@ -80,7 +90,9 @@ from proot_distro.helpers.docker import (
     layer_cache_path,
     referenced_blob_digests,
 )
-from proot_distro.locking import LockStateUnknown, busy_locks
+from proot_distro.locking import (
+    CACHE_LOCKS_DIR, CacheLock, LockStateUnknown, busy_locks,
+)
 from proot_distro import dirfd, statedir
 from proot_distro.build_scratch import reclaim_scratch_roots
 from proot_distro.container_staging import reclaim_staging
@@ -169,8 +181,11 @@ def _open_cache_root() -> int:
         return statedir.open_state_dir(BASE_CACHE_DIR)
 
 
-def _tree_size(root_fd: int) -> int:
+def _tree_size(root_fd: int, skip=frozenset()) -> int:
     """Total bytes of the regular files under root_fd.
+
+    Entries of root_fd itself named in *skip* are left out, with
+    everything under them.
 
     os.walk() plus os.stat()/os.chmod() on each name was the shape of
     this, and every one of those calls follows a symlink. The cache is
@@ -209,6 +224,8 @@ def _tree_size(root_fd: int) -> int:
                     os.close(fd)
                 continue
             name = pending.pop()
+            if fd == root_fd and name in skip:
+                continue
             try:
                 st = dirfd.lstat_at(fd, name)
             except OSError:
@@ -224,6 +241,11 @@ def _tree_size(root_fd: int) -> int:
         dirfd.close_frames(stack)
         raise
     return total
+
+
+# The cache's own lock directory, at its root. Not cache content: the
+# full clear leaves it in place and no byte count includes it.
+_LOCKS_ENTRY = os.path.basename(CACHE_LOCKS_DIR)
 
 
 def _context(value):
@@ -242,7 +264,7 @@ def _cache_size() -> int:
             f"{quote_error(exc)}. Nothing was removed."
         ) from exc
     try:
-        return _tree_size(root_fd)
+        return _tree_size(root_fd, skip={_LOCKS_ENTRY})
     finally:
         os.close(root_fd)
 
@@ -306,9 +328,10 @@ def _clear_cache_dir(mode, orphan, build_cache, context) -> CacheCleanup:
         ) from exc
 
     try:
-        total = _tree_size(root_fd)
+        total = _tree_size(root_fd, skip={_LOCKS_ENTRY})
         try:
-            names = dirfd.listdir_at(root_fd)
+            names = [name for name in dirfd.listdir_at(root_fd)
+                     if name != _LOCKS_ENTRY]
         except OSError as exc:
             raise OperationFailure(
                 f"cannot read the cache directory "
@@ -490,7 +513,45 @@ def _collect_orphans(dir_fd, keep: set) -> tuple:
 def _sweep_layers(
     drop_build_index: bool, context: OperationContext,
 ) -> tuple:
-    """Delete the layer blobs nothing references, and optionally the index."""
+    """Delete the layer blobs nothing references, and optionally the index.
+
+    Holds the cache lock exclusively from before the first look at what
+    is referenced until the last blob is gone: no install, build, push or
+    image removal -- in this runtime directory or any other one sharing
+    the cache -- is running when the sweep starts, and none starts before
+    it ends.
+    """
+    why = (
+        "A build in progress has recorded steps whose layers this "
+        "would unpin, and it names them in the image it stores last "
+        "of all"
+        if drop_build_index else
+        "A build or install in progress writes layers that nothing "
+        "references yet, so they cannot be told apart from orphans"
+    )
+    lock = CacheLock(exclusive=True, command="clear-cache")
+    if not lock.acquire():
+        detail = lock.blocked_detail()
+        if detail:
+            raise BusyFailure(
+                f"cannot lock the download cache: {detail} Nothing was "
+                f"deleted."
+            )
+        raise BusyFailure(
+            f"another {PROGRAM_NAME} command is using the download "
+            f"cache{lock.holder_hint()}. {why}; try again once it has "
+            f"finished."
+        )
+    try:
+        return _sweep_locked(drop_build_index, context, why)
+    finally:
+        lock.release()
+
+
+def _sweep_locked(
+    drop_build_index: bool, context: OperationContext, why: str,
+) -> tuple:
+    """_sweep_layers' work, with the cache lock held exclusively."""
     mode = "build_cache" if drop_build_index else "orphan"
 
     try:
@@ -507,14 +568,6 @@ def _sweep_layers(
             f"try again."
         ) from exc
     if busy:
-        why = (
-            "A build in progress has recorded steps whose layers this "
-            "would unpin, and it names them in the image it stores last "
-            "of all"
-            if drop_build_index else
-            "A build or install in progress writes layers that nothing "
-            "references yet, so they cannot be told apart from orphans"
-        )
         raise BusyFailure(
             f"another {PROGRAM_NAME} command is running{busy[0][1]}. "
             f"{why}; try again once it has finished."

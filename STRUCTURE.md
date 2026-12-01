@@ -193,10 +193,10 @@ what the command takes (see `locking.py`).
 
 | Command (aliases) | Module | Does | Lock |
 | --- | --- | --- | --- |
-| `install` (`add`, `i`, `in`, `ins`) | `install.py` | Pull a reference, or unpack a local/URL OCI layout or rootfs tarball, into `containers/<name>/`. Writes `manifest.json`. | container, exclusive |
-| `remove` (`rm`) | `remove.py` | Delete a container, or with `--image` a cached image. | container, exclusive; `--image`: build lock |
+| `install` (`add`, `i`, `in`, `ins`) | `install.py` | Pull a reference, or unpack a local/URL OCI layout or rootfs tarball, into `containers/<name>/`. Writes `manifest.json`. | container, exclusive; cache, shared |
+| `remove` (`rm`) | `remove.py` | Delete a container, or with `--image` a cached image. | container, exclusive; `--image`: build lock, cache shared |
 | `rename` | `rename.py` | Rename a container and rewrite its l2s symlinks. | exclusive |
-| `reset` | `reset.py` | Reinstall from the image recorded in `manifest.json`. | exclusive |
+| `reset` | `reset.py` | Reinstall from the image recorded in `manifest.json`. | exclusive; cache, shared |
 | `login` (`sh`) | `login/` | Adapt CLI arguments to shared preparation, then start a shell or command. | container, shared |
 | `run` | `run.py` | Adapt CLI arguments to shared OCI Entrypoint/Cmd preparation. | shared |
 | `list` (`li`, `ls`) | `list.py` | Installed containers, or `--image` for cached images. | none |
@@ -205,11 +205,11 @@ what the command takes (see `locking.py`).
 | `restore` | `restore.py` | Recreate a container from a backup. | exclusive |
 | `copy` (`cp`) | `copy.py` | Copy/move between host and containers. | shared on source, exclusive on destination |
 | `sync` | `sync.py` | Mirror a tree (size+mtime or CRC32), optional `--delete`. | same as `copy` |
-| `build` | `build.py` | Orchestrate a Dockerfile build, write outputs. | build lock |
-| `push` | `push.py` | Upload a built image to a registry. | build lock |
+| `build` | `build.py` | Orchestrate a Dockerfile build, write outputs. | build lock; cache, shared |
+| `push` | `push.py` | Upload a built image to a registry. | build lock; cache, shared |
 | `ps` | `ps.py` | List live sessions from the session registry. | none |
 | `kill` | `kill.py` | Tear down a session's whole process tree. | none |
-| `clear-cache` (`clear`, `cl`) | `clear_cache.py` | Delete the download cache, or only orphan blobs / the build index. The orphan and build-index sweeps refuse while another command holds an exclusive lock. | none taken; sweeps probe for held locks |
+| `clear-cache` (`clear`, `cl`) | `clear_cache.py` | Delete the download cache, or only orphan blobs / the build index. The orphan and build-index sweeps refuse while another command uses the cache, and keep any from starting until they end. | sweeps: cache, exclusive, plus a probe for held locks |
 
 Session implementation is split by concern:
 
@@ -259,7 +259,7 @@ Roughly bottom-up. Higher entries import lower ones.
 | `dirfd.py` | `openat(2)`-based file operations: every call takes `(dir_fd, name)` and opens with `O_NOFOLLOW`. Also copy, remove, and tree walks that hold one fd per level. |
 | `statedir.py` | Walks down from a trust root (`RUNTIME_DIR`, `BASE_CACHE_DIR`) one `O_NOFOLLOW` step at a time and returns the descriptor. |
 | `atomic.py` | Temp file created `O_EXCL` off a directory fd, written through its descriptor, renamed into place. |
-| `locking.py` | `flock(2)` locks: `ContainerLock` (shared/exclusive, per name) and `BuildLock` (per image and arch). Non-blocking. |
+| `locking.py` | `flock(2)` locks: `ContainerLock` (shared/exclusive, per name, under `RUNTIME_DIR`), `BuildLock` (per image and arch) and `CacheLock` (the whole download cache: shared by its writers, exclusive for the sweep), both under `BASE_CACHE_DIR`, so they hold across runtime folders that share a cache. Non-blocking. |
 | `paths.py` | Container layout helpers, `[container:]path` specs, `pin_path()`, overlap checks. |
 | `guestfile.py` | Read a file the way the guest sees it (chroot-style symlink following, capped, FIFO-safe). |
 | `l2s.py` | Rewrite proot link2symlink targets after a rootfs moves. |
@@ -283,7 +283,6 @@ RUNTIME_DIR                    Termux: <prefix>/var/lib/proot-distro
     sysdata/                   Fake /proc and /sys files
   sessions/<pid>.json          Active proot sessions
   locks/<name>.lock            Container locks
-  locks/build/<key>.lock       Build locks
   build-tmp/                   Scratch roots for running builds (locked;
                                a dead build's is swept by the next
                                build or clear-cache; see build_scratch.py)
@@ -298,6 +297,8 @@ BASE_CACHE_DIR                 Termux: <RUNTIME_DIR>/cache
   oci_layers/<algo>_<hex>      Layer and config blobs, named by digest
   oci_manifests/<key>.json     One entry per (reference, arch)
   build_cache_index.json       Recipe hash -> cached layer digests
+  locks/cache.lock             Cache lock (kept by a full clear-cache)
+  locks/build/<key>.lock       Build locks
 ```
 
 A manifest-cache entry plus its blobs is what the commands call an *image*.
