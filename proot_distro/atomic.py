@@ -23,7 +23,8 @@
 # layer / manifest writer in the codebase. Centralising it gives us a
 # single place to:
 #
-#   - resolve the destination directory and create it if missing,
+#   - resolve the destination directory and create it if missing
+#     (unless the caller says the directory is the user's to have made),
 #   - mint a process-unique tmp filename so concurrent writers cannot
 #     race on a shared <dest>.tmp,
 #   - guarantee the tmp file is removed when the with-block exits
@@ -73,6 +74,7 @@ import os
 import tempfile
 
 from proot_distro import dirfd, statedir
+from proot_distro.interrupts import defer_interrupts
 
 
 def _state_location(path: str):
@@ -90,7 +92,8 @@ def _state_location(path: str):
 
 
 @contextlib.contextmanager
-def atomic_replace(path: str, *, suffix: str = ".tmp"):
+def atomic_replace(path: str, *, suffix: str = ".tmp",
+                   create_dirs: bool = True):
     """Yield an open fd on a tmp next to *path*; rename it on success.
 
     The caller writes through the descriptor — with os.write(), or by
@@ -112,14 +115,20 @@ def atomic_replace(path: str, *, suffix: str = ".tmp"):
     O_NOFOLLOW walk from that root rather than by name, and a component
     that is not a plain directory raises ENOTDIR instead of being
     followed — see the note at the top of this module.
+
+    A missing destination directory is made, unless *create_dirs* is
+    false: then it raises FileNotFoundError like any other path that is
+    not there. That is for a file the user named (`backup -o`), whose
+    directory is the user's to have made: a mistyped one is reported, as
+    tar and `docker save -o` report it, instead of being created.
     """
     root, parts = _state_location(path)
     if root is None:
-        yield from _replace_by_name(path, suffix)
+        yield from _replace_by_name(path, suffix, create_dirs)
         return
 
     dir_fd = statedir.open_state_dir(
-        os.path.join(root, *parts[:-1]), create=True,
+        os.path.join(root, *parts[:-1]), create=create_dirs,
     )
     try:
         yield from _replace_at(dir_fd, parts[-1], suffix)
@@ -138,6 +147,23 @@ def atomic_write(path: str, mode: str = "wb", *, suffix: str = ".tmp",
     atomic_replace() closes that.
     """
     with atomic_replace(path, suffix=suffix) as fd:
+        with open(fd, mode, closefd=False, **kwargs) as fh:
+            yield fh
+
+
+@contextlib.contextmanager
+def atomic_write_at(dir_fd: int, name: str, mode: str = "wb", *,
+                    suffix: str = ".tmp", **kwargs):
+    """atomic_write() for *name* in a directory the caller holds open.
+
+    For a writer whose destination has no name yet that would reach it: a
+    container being built in a staging directory (container_staging.py)
+    writes its manifest.json there, and the path it will have does not
+    exist until the very end. The temporary is made, written, checked and
+    renamed in *dir_fd* exactly as atomic_replace() does it below a
+    validated state directory.
+    """
+    with contextlib.contextmanager(_replace_at)(dir_fd, name, suffix) as fd:
         with open(fd, mode, closefd=False, **kwargs) as fh:
             yield fh
 
@@ -193,8 +219,12 @@ def _replace_at(dir_fd: int, name: str, suffix: str):
     # that must read its own bytes back (a layer blob handed to the
     # extractor) does it through this descriptor rather than by opening
     # the name a second time.
-    fd, _st = dirfd.open_new_at(dir_fd, tmp_name, 0o600, readable=True)
+    fd = None
     try:
+        with defer_interrupts():
+            fd, _st = dirfd.open_new_at(
+                dir_fd, tmp_name, 0o600, readable=True
+            )
         yield fd
         written = os.fstat(fd)
         os.close(fd)
@@ -240,16 +270,20 @@ def _publish_at(dir_fd: int, tmp_name: str, name: str, written) -> None:
     os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
 
-def _replace_by_name(path: str, suffix: str):
+def _replace_by_name(path: str, suffix: str, create_dirs: bool = True):
     """atomic_replace's body for a path the user chose, not the program."""
     dest_dir = os.path.dirname(path) or "."
-    os.makedirs(dest_dir, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(
-        prefix=os.path.basename(path) + ".",
-        suffix=suffix,
-        dir=dest_dir,
-    )
+    if create_dirs:
+        os.makedirs(dest_dir, exist_ok=True)
+    fd = None
+    tmp = None
     try:
+        with defer_interrupts():
+            fd, tmp = tempfile.mkstemp(
+                prefix=os.path.basename(path) + ".",
+                suffix=suffix,
+                dir=dest_dir,
+            )
         yield fd
         os.close(fd)
         fd = None
@@ -257,8 +291,9 @@ def _replace_by_name(path: str, suffix: str):
     except BaseException:
         if fd is not None:
             _close_quietly(fd)
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         raise

@@ -13,7 +13,17 @@ import pytest
 from proot_distro.arch import get_device_cpu_arch
 from proot_distro.commands.build import command_build
 from proot_distro.helpers.docker.cache import load_manifest_cache
-from proot_distro.paths import container_manifest, container_rootfs
+from proot_distro import container_staging
+from proot_distro.constants import CONTAINERS_DIR
+from proot_distro.operation_errors import (
+    BusyFailure, IntegrityFailure, NetworkFailure, NotFoundFailure,
+    RegistryAuthenticationError,
+)
+from proot_distro.operations import build as build_service
+from proot_distro.operations import install as install_service
+from proot_distro.paths import (
+    container_manifest, container_rootfs, installed_container_names,
+)
 
 
 def _make_context(tmp_path):
@@ -269,3 +279,151 @@ def test_build_reads_a_dockerfile_at_the_cap(tmp_path, monkeypatch):
     ctx.mkdir()
     (ctx / "Dockerfile").write_text(text)
     command_build(_build_args(ctx, tags=["capdf:1"]))
+
+
+def test_build_reports_a_failed_install_as_step_once(tmp_path, capsys):
+    """Regression: an --install-as failure not an OperationFailure was a
+    traceback.
+
+    The build CLI caught OperationFailure only, while the install step
+    passes on whatever install_container() raises. An image with no
+    filesystem layer -- `FROM scratch` and a CMD -- builds, and its
+    install is refused with a plain RuntimeError.
+    """
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text('FROM scratch\nCMD ["/bin/sh"]\n')
+    with pytest.raises(SystemExit) as exc:
+        command_build(_build_args(ctx, tags=["nolayers:1"],
+                                  install_as="nolayers"))
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    reason = "Manifest for 'nolayers:1' contains no filesystem layers."
+    assert f"Failed to install: {reason}" in err
+    assert err.count(reason) == 1
+    assert installed_container_names() == []
+    # The image was built; only its install failed.
+    manifest, _repo, _config = load_manifest_cache(
+        "nolayers:1", get_device_cpu_arch()
+    )
+    assert manifest is not None
+
+
+@pytest.mark.parametrize("failure", [
+    IntegrityFailure, NetworkFailure, RegistryAuthenticationError,
+    NotFoundFailure, BusyFailure,
+])
+def test_build_reports_each_kind_of_install_as_failure_once(
+        tmp_path, capsys, monkeypatch, failure):
+    """Regression: the first three were a traceback, the last two said
+    twice.
+
+    What the pull of the built image can end in once its cached layers
+    are gone and the registry is asked for them. The install reports its
+    failure itself ("Failed to install: ..."), and the build CLI must
+    print only what nothing reported.
+    """
+    def pull(image_ref, *_args, **_kwargs):
+        raise failure(f"pull of '{image_ref}' failed")
+
+    monkeypatch.setattr(install_service, "pull_image", pull)
+    ctx = _make_context(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        command_build(_build_args(ctx, install_as="box"))
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Failed to install: pull of 'myimg:1' failed" in err
+    assert err.count("pull of 'myimg:1' failed") == 1
+    assert installed_container_names() == []
+
+
+def _interrupt(*_args, **_kwargs):
+    raise KeyboardInterrupt
+
+
+def _interrupt_the_staging_removal(monkeypatch):
+    """Have a Ctrl-C land as the unfinished container is removed.
+
+    Once, and after the removal: what the second Ctrl-C a user presses
+    while the cleanup runs looks like to everything above it.
+    """
+    real_remove = container_staging.statedir.remove_state_tree
+    pressed = []
+
+    def remove(path, *args, **kwargs):
+        result = real_remove(path, *args, **kwargs)
+        if os.path.dirname(path) == CONTAINERS_DIR and not pressed:
+            pressed.append(path)
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(
+        container_staging.statedir, "remove_state_tree", remove
+    )
+    return pressed
+
+
+def test_build_says_aborted_once_when_the_install_as_step_is_interrupted(
+        tmp_path, capsys, monkeypatch):
+    """Regression: a Ctrl-C during the install step was said twice.
+
+    The install says "Aborted by user." itself, as `install` does, and
+    the build CLI said it again for the same interrupt.
+    """
+    monkeypatch.setattr(install_service, "pull_image", _interrupt)
+    ctx = _make_context(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        command_build(_build_args(ctx, install_as="box"))
+    assert exc.value.code == 1
+    assert capsys.readouterr().err.count("Aborted by user.") == 1
+    assert installed_container_names() == []
+
+
+def test_build_says_aborted_once_when_a_second_ctrl_c_stops_the_cleanup(
+        tmp_path, capsys, monkeypatch):
+    """The Ctrl-C that stops the removal of the unfinished container is a
+    new interrupt, raised while the first was handled; the first was
+    said, and the second is not news."""
+    monkeypatch.setattr(install_service, "pull_image", _interrupt)
+    pressed = _interrupt_the_staging_removal(monkeypatch)
+    ctx = _make_context(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        command_build(_build_args(ctx, install_as="box"))
+    assert exc.value.code == 1
+    assert pressed, "the second Ctrl-C never landed"
+    assert capsys.readouterr().err.count("Aborted by user.") == 1
+
+
+def test_build_says_aborted_when_the_cleanup_after_a_failure_is_interrupted(
+        tmp_path, capsys, monkeypatch):
+    """A Ctrl-C after a failure the install reported is still news.
+
+    Only an interrupt that was said counts as said: the user pressed
+    Ctrl-C after "Failed to install: ...", and the command must say why
+    it stopped, as master's did.
+    """
+    def pull(image_ref, *_args, **_kwargs):
+        raise IntegrityFailure(f"pull of '{image_ref}' failed")
+
+    monkeypatch.setattr(install_service, "pull_image", pull)
+    pressed = _interrupt_the_staging_removal(monkeypatch)
+    ctx = _make_context(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        command_build(_build_args(ctx, install_as="box"))
+    assert exc.value.code == 1
+    assert pressed, "the Ctrl-C never landed"
+    err = capsys.readouterr().err
+    assert err.count("Failed to install: pull of 'myimg:1' failed") == 1
+    assert err.count("Aborted by user.") == 1
+    assert installed_container_names() == []
+
+
+def test_build_says_aborted_once_when_the_build_is_interrupted(
+        tmp_path, capsys, monkeypatch):
+    """The build itself says nothing; the CLI says it, once."""
+    monkeypatch.setattr(build_service.BuildEngine, "run", _interrupt)
+    ctx = _make_context(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        command_build(_build_args(ctx, install_as="box"))
+    assert exc.value.code == 1
+    assert capsys.readouterr().err.count("Aborted by user.") == 1

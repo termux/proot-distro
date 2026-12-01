@@ -120,3 +120,77 @@ def test_an_empty_workingdir_falls_back_to_root(builders, capsys):
     code, out, _err = _run(capsys)
     assert code == 0
     assert "--cwd=/" in out
+
+
+# --- a Termux-type container ----------------------------------------------
+#
+# The Termux home is where `login` starts in a Termux-type container. The
+# shared session preparation applied it before `run` resolved the image's
+# WorkingDir, and the resolution keeps any directory it is handed, so
+# `run` started in the Termux home whatever the image said.
+
+def _termux_container(builders, **config):
+    from proot_distro.constants import TERMUX_PREFIX
+    builders.make_container("box", arch=HOST_ARCH, with_passwd=False,
+                            files={f"{TERMUX_PREFIX}/bin/login": ""},
+                            manifest={
+                                "image_ref": "x:1", "arch": HOST_ARCH,
+                                "manifest": {"schemaVersion": 2, "layers": []},
+                                "image_config": {"config": dict(config)},
+                            })
+
+
+def _cwd(out):
+    """The --cwd proot is handed in the inspected command."""
+    found = [line for line in out.splitlines() if "--cwd=" in line]
+    assert len(found) == 1, out
+    return found[0].strip().strip("\\").strip().strip('"')
+
+
+def test_run_in_a_termux_container_starts_in_the_images_workingdir(
+        builders, capsys):
+    _termux_container(builders, Cmd=["/bin/sh"], WorkingDir="/srv")
+    code, out, _err = _run(capsys)
+    assert code == 0
+    assert _cwd(out) == "--cwd=/srv"
+
+
+@pytest.mark.parametrize("config", [
+    {"Cmd": ["/bin/sh"]},
+    {"Cmd": ["/bin/sh"], "WorkingDir": ""},
+    {"Cmd": ["/bin/sh"], "WorkingDir": None},
+])
+def test_run_in_a_termux_container_falls_back_to_root(builders, capsys,
+                                                       config):
+    _termux_container(builders, **config)
+    code, out, _err = _run(capsys)
+    assert code == 0
+    assert _cwd(out) == "--cwd=/"
+
+
+def test_run_in_a_termux_container_honours_work_dir(builders, capsys):
+    _termux_container(builders, Cmd=["/bin/sh"], WorkingDir="/srv")
+    code, out, _err = _run(capsys, work_dir="/opt")
+    assert code == 0
+    assert _cwd(out) == "--cwd=/opt"
+
+
+def test_run_in_a_termux_container_refuses_a_malformed_workingdir(
+        builders, capsys):
+    # Reached only now: the default used to stand in for the image's
+    # value before it was read, so a malformed one went unnoticed.
+    _termux_container(builders, Cmd=["/bin/sh"], WorkingDir=5)
+    code, _out, err = _run(capsys)
+    assert code == 1
+    assert "WorkingDir that is not a string" in err
+
+
+def test_login_in_a_termux_container_still_starts_in_the_termux_home(
+        builders, capsys):
+    from proot_distro.commands.login import command_login
+    from proot_distro.constants import TERMUX_HOME
+    _termux_container(builders, Cmd=["/bin/sh"], WorkingDir="/srv")
+    with pytest.raises(SystemExit) as exc:
+        command_login(_args())
+    assert exc.value.code == 0
+    assert _cwd(capsys.readouterr().out) == f"--cwd={TERMUX_HOME}"

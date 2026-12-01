@@ -315,10 +315,21 @@ HELP_PAGES = {
                     "their rootfs is a separate copy - so they are "
                     "never affected. Because the build cache counts as "
                     "a reference, --orphan never shrinks it; that is "
-                    "what --build-cache is for. The sweep refuses to "
-                    f"run while another {PROGRAM_NAME} command holds a "
-                    "lock, since a build in progress has layers on disk "
-                    "that nothing references yet."
+                    "what --build-cache is for. The sweep also deletes "
+                    "the layers 'remove --image' had to leave behind "
+                    "while the cache was busy."
+                ),
+            },
+            {
+                "title": "CACHE IN USE",
+                "intro": (
+                    "In every mode, clear-cache refuses to run while "
+                    f"another {PROGRAM_NAME} command uses the cache, "
+                    "also through another data folder sharing it, or "
+                    "changes a container: a build in progress has "
+                    "layers on disk that nothing references yet. "
+                    "Nothing is deleted then; run it again once that "
+                    "command has finished."
                 ),
             },
             {
@@ -824,6 +835,19 @@ HELP_PAGES = {
             f"{PROGRAM_NAME} remove --image ubuntu:24.04",
             f"{PROGRAM_NAME} rm -i -a aarch64 myapp:latest",
         ],
+        "footer": [
+            {
+                "title": "IMAGE LAYERS",
+                "intro": (
+                    "Removing an image also deletes the layers no other "
+                    "cached image uses. While another "
+                    f"{PROGRAM_NAME} command uses the cache (a build may "
+                    "need them), they stay on disk; the image is gone "
+                    "all the same, and the first command to find the "
+                    "cache free deletes them."
+                ),
+            },
+        ],
     },
 
     "rename": {
@@ -852,6 +876,10 @@ HELP_PAGES = {
             "Rebuild the specified container from scratch using the "
             "stored Docker image manifest. All current data inside "
             "the container will be lost."
+            "\n\n"
+            "The old container is removed before the new one is "
+            "written. If the reset fails, it tells you how to install "
+            "the container again."
             "\n\n"
             "Works only with containers created from Docker images."
         ),

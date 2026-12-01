@@ -29,6 +29,9 @@ def test_validate_digest_accepts(digest):
     "sha256:../../x",     # traversal in hex part
     "sha256:dead/beef",   # separator in hex
     "sha 256:abcd",       # space in algo
+    "sha256:abcd\n",      # `$` matched before a trailing newline
+    "\nsha256:abcd",
+    "sha256:ab\ncd",
     "",
 ])
 def test_validate_digest_rejects(digest):
@@ -230,6 +233,7 @@ def test_record_string_fields_survive_an_entry_that_lies_about_them():
     assert record["arch"] == ""
     assert record["created"] == ""
     assert record["image_id"] == "ab" * 32
+    assert record["config_digest"] == "sha256:" + "ab" * 32
 
 
 # ---------------------------------------------------------------------------
@@ -310,7 +314,10 @@ def test_open_verified_layer_reads_the_bytes_it_hashed(builders):
         os.close(fd)
 
 
-def test_open_verified_layer_evicts_and_warns(builders, capsys):
+def test_open_verified_layer_refuses_and_warns_but_deletes_nothing(
+        builders, capsys):
+    # Whoever obtains the blob again renames it onto the name, which
+    # replaces this file; deleting it by name is what lost good copies.
     digest, _size, _diff = builders.seed_cached_layer(
         [{"name": "etc/x", "type": "file", "data": b"1"}]
     )
@@ -319,19 +326,96 @@ def test_open_verified_layer_evicts_and_warns(builders, capsys):
         fh.write(b"not the layer this name promises")
 
     assert cache.open_verified_layer(digest) is None
-    assert not os.path.exists(path), "a mismatched blob is dropped"
+    assert os.path.isfile(path)
     assert "does not match its digest" in capsys.readouterr().err
 
 
-def test_open_verified_layer_keeps_blob_when_evict_false(builders):
+def test_a_good_copy_renamed_in_during_the_check_survives(
+        builders, monkeypatch):
+    """Regression: the bad blob was unlinked by name after its hash.
+
+    The hash takes as long as the blob is big, and a concurrent download
+    renames its verified copy onto the name meanwhile. The unlink that
+    followed took that copy, which a build may already be naming in the
+    image it stores.
+    """
     digest, _size, _diff = builders.seed_cached_layer(
         [{"name": "etc/x", "type": "file", "data": b"1"}]
     )
     path = cache.layer_cache_path(digest)
+    good = open(path, "rb").read()
     with open(path, "wb") as fh:
         fh.write(b"tampered")
-    assert cache.open_verified_layer(digest, evict=False) is None
-    assert os.path.isfile(path)
+    real = cache.fd_matches_digest
+
+    def download_lands_meanwhile(fd, dg):
+        answer = real(fd, dg)
+        with open(path + ".tmp-download", "wb") as fh:
+            fh.write(good)
+        os.replace(path + ".tmp-download", path)
+        return answer
+
+    monkeypatch.setattr(cache, "fd_matches_digest", download_lands_meanwhile)
+    assert cache.open_verified_layer(digest) is None
+    monkeypatch.setattr(cache, "fd_matches_digest", real)
+
+    assert open(path, "rb").read() == good
+    fd = cache.open_verified_layer(digest)
+    assert fd is not None
+    os.close(fd)
+
+
+def test_a_rejected_file_is_hashed_and_reported_once(builders, monkeypatch,
+                                                     capsys):
+    # A pull rejects the blob, then download_blob() looks in the cache
+    # again for a copy another process may have put there.
+    digest, _size, _diff = builders.seed_cached_layer(
+        [{"name": "etc/x", "type": "file", "data": b"1"}]
+    )
+    path = cache.layer_cache_path(digest)
+    good = open(path, "rb").read()
+    with open(path, "wb") as fh:
+        fh.write(b"tampered")
+    hashed = []
+    real = cache.fd_matches_digest
+
+    def counting(fd, dg):
+        hashed.append(dg)
+        return real(fd, dg)
+
+    monkeypatch.setattr(cache, "fd_matches_digest", counting)
+
+    assert cache.open_verified_layer(digest) is None
+    assert cache.open_verified_layer(digest) is None
+    assert hashed == [digest]
+    assert capsys.readouterr().err.count("does not match its digest") == 1
+
+    # A copy published under the name since is a new file: looked at.
+    with open(path + ".new", "wb") as fh:
+        fh.write(good)
+    os.replace(path + ".new", path)
+    fd = cache.open_verified_layer(digest)
+    assert fd is not None
+    os.close(fd)
+    assert hashed == [digest, digest]
+
+
+def test_a_rejected_file_written_again_in_place_is_looked_at_again(builders):
+    digest, _size, _diff = builders.seed_cached_layer(
+        [{"name": "etc/x", "type": "file", "data": b"1"}]
+    )
+    path = cache.layer_cache_path(digest)
+    good = open(path, "rb").read()
+    with open(path, "r+b") as fh:
+        fh.write(b"\0" * 8)
+    assert cache.open_verified_layer(digest) is None
+
+    with open(path, "r+b") as fh:          # same inode, repaired
+        fh.write(good[:8])
+    os.utime(path, ns=(1, 1))              # and a timestamp moved
+    fd = cache.open_verified_layer(digest)
+    assert fd is not None
+    os.close(fd)
 
 
 def test_open_verified_layer_missing_blob():
@@ -350,7 +434,7 @@ def test_open_verified_layer_refuses_a_symlinked_blob(builders, tmp_path):
     os.replace(path, str(elsewhere))
     os.symlink(str(elsewhere), path)
 
-    assert cache.open_verified_layer(digest, evict=False) is None
+    assert cache.open_verified_layer(digest) is None
 
 
 def test_open_required_layer_refuses_without_deleting(builders):

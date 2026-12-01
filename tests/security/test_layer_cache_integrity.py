@@ -25,7 +25,7 @@ from proot_distro.helpers.build_engine import run_step
 from proot_distro.helpers.build_engine.engine import BuildEngine
 from proot_distro.helpers.build_engine.errors import BuildError
 from proot_distro.helpers.docker import pull as pull_mod
-from proot_distro.helpers.docker import push as push_mod
+from proot_distro.operations import push as push_mod
 from proot_distro.constants import LAYER_CACHE_DIR
 from proot_distro.helpers.docker.cache import (
     blob_present, layer_cache_name, layer_cache_path,
@@ -63,7 +63,7 @@ def _seed_image(builders, image_ref="x:1", arch="x86_64", members=BENIGN):
 
 
 # ---------------------------------------------------------------------------
-# pull: a poisoned cache entry is discarded, not applied
+# pull: a poisoned cache entry is refused, not applied
 # ---------------------------------------------------------------------------
 
 def test_pull_refetches_a_poisoned_cached_layer(tmp_path, builders,
@@ -238,7 +238,8 @@ def test_pull_refuses_an_unhashable_digest(tmp_path, builders, monkeypatch):
 
 def test_download_blob_does_not_trust_a_cached_name(builders, monkeypatch):
     # Even called directly, download_blob re-hashes what it already has:
-    # a poisoned file is dropped and the blob fetched again.
+    # a poisoned file is refused, the blob fetched again, and the fresh
+    # copy renamed over the poisoned one.
     from proot_distro.helpers.docker import layers as layers_mod
 
     digest, _size, _diff = builders.seed_cached_layer(BENIGN)
@@ -257,6 +258,7 @@ def test_download_blob_does_not_trust_a_cached_name(builders, monkeypatch):
     path = layers_mod.download_blob("library/x", digest, "", "https://r")
     assert served, "the cached file was handed back without a check"
     assert open(path, "rb").read() == good
+    assert open(layer_cache_path(digest), "rb").read() == good
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +424,7 @@ def test_push_refuses_a_poisoned_layer_blob(builders, monkeypatch):
                         lambda *a, **k: uploaded.append(a))
 
     with pytest.raises(RuntimeError, match="does not match its digest"):
-        push_mod.push_image("reg.example/me/app:latest", "x86_64")
+        push_mod._push_registry_image("reg.example/me/app:latest", "x86_64")
     assert uploaded == []
     # Nothing deleted: a built layer exists nowhere else.
     assert os.path.isfile(layer_cache_path(digest))
@@ -543,7 +545,7 @@ def hijacked_layer_cache(tmp_path):
 
     The decoy carries the *name* a real digest maps to and content that
     does not hash to it, which is what makes it both a candidate to read
-    and a candidate to evict.
+    and a candidate to refuse.
     """
     digest = "sha256:" + "0" * 64
     host_dir = tmp_path / "host-dir"
@@ -562,11 +564,11 @@ def test_verified_layer_does_not_read_through_a_symlinked_cache(
     assert decoy.exists()
 
 
-def test_eviction_does_not_unlink_through_a_symlinked_cache(
+def test_a_rejected_blob_is_not_unlinked_through_a_symlinked_cache(
         hijacked_layer_cache):
     digest, decoy = hijacked_layer_cache
-    open_verified_layer(digest, evict=True)
-    assert decoy.exists(), "eviction deleted a host file"
+    open_verified_layer(digest)
+    assert decoy.exists(), "a rejected blob's name deleted a host file"
 
 
 def test_required_layer_does_not_read_through_a_symlinked_cache(
@@ -590,7 +592,7 @@ def test_a_planted_blob_name_is_not_a_blob(builders):
     real = path + ".moved"
     os.rename(path, real)
     os.symlink(real, path)
-    assert open_verified_layer(digest, evict=False) is None
+    assert open_verified_layer(digest) is None
     assert blob_present(digest) is False
     # Refused, not deleted: the link is not ours to remove by hashing it.
     assert os.path.lexists(path)

@@ -24,6 +24,16 @@ os.environ["XDG_CACHE_HOME"] = os.path.join(_SANDBOX, "cache")
 os.environ["HOME"] = os.path.join(_SANDBOX, "home")
 os.makedirs(os.environ["HOME"], exist_ok=True)
 
+# The system temporary directory too: a build falls back to it, and the
+# build scratch sweep looks there for roots dead builds left, so the
+# host's own must stay out of reach. TMPDIR carries it to the API
+# workers, tempfile.tempdir to this process. pytest's temporary root is
+# pinned where it was, so tmp_path is unaffected.
+os.environ.setdefault("PYTEST_DEBUG_TEMPROOT", tempfile.gettempdir())
+os.environ["TMPDIR"] = os.path.join(_SANDBOX, "tmp")
+os.makedirs(os.environ["TMPDIR"])
+tempfile.tempdir = os.environ["TMPDIR"]
+
 # Deterministic, color-free output so assertions can match plain text.
 os.environ["PD_FORCE_NO_COLORS"] = "1"
 
@@ -33,13 +43,19 @@ for _v in (
     "TERMUX_VERSION",
     "TERMUX_APP__APP_VERSION_NAME",
     "TERMUX_APP__PACKAGE_NAME",
-    "TERMUX__HOME",
-    "TERMUX__PREFIX",
     "PD_DOCKER_AUTH",
     "PROOT_NO_SECCOMP",
     "PROOT_VERBOSE",
 ):
     os.environ.pop(_v, None)
+
+# Do not let Android detection fall back to the real Termux paths. Android is
+# itself one detection indicator, and a readable default Termux prefix would
+# be a second one even after the identifying environment variables above were
+# removed. Nonexistent paths below the sandbox keep this test process in its
+# intended non-Termux mode without weakening the sandbox guard.
+os.environ["TERMUX__HOME"] = os.path.join(_SANDBOX, "not-termux-home")
+os.environ["TERMUX__PREFIX"] = os.path.join(_SANDBOX, "not-termux-prefix")
 
 # Make tests/_builders.py importable as a top-level module from any test
 # (pytest's default "prepend" import mode only puts each test's own dir on
@@ -59,7 +75,8 @@ import _builders  # noqa: E402
 # ---------------------------------------------------------------------------
 
 def _assert_sandboxed():
-    for path in (constants.RUNTIME_DIR, constants.BASE_CACHE_DIR):
+    for path in (constants.RUNTIME_DIR, constants.BASE_CACHE_DIR,
+                 tempfile.gettempdir()):
         if not os.path.abspath(path).startswith(_SANDBOX):
             raise RuntimeError(
                 f"proot-distro path {path!r} is not inside the test sandbox "
@@ -132,11 +149,24 @@ def _clear_child_subreaper():
         pass
 
 
+def _forget_rejected_blobs():
+    """Drop the record of blobs found not to match their digest.
+
+    It is keyed by inode and timestamps, so a later test's file is
+    practically never taken for an earlier one's; cleared all the same,
+    as every other piece of process state a test leaves is.
+    """
+    from proot_distro.helpers.docker import cache
+
+    cache._rejected.clear()
+
+
 @pytest.fixture(autouse=True)
 def _clean_runtime():
     """Reset process globals and wipe the runtime/cache trees around each test."""
     message.set_quiet(False)
     locking._held_exclusive.clear()
+    _forget_rejected_blobs()
     _clear_child_subreaper()
     for d in (constants.RUNTIME_DIR, constants.BASE_CACHE_DIR):
         left = _remove_tree(d)

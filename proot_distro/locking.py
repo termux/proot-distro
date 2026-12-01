@@ -20,7 +20,7 @@
 
 # Advisory file-based locking for proot-distro.
 #
-# Two distinct lock namespaces:
+# Three lock namespaces:
 #
 #   ContainerLock — keyed by container name. Used by every command that
 #     touches a container's rootfs.
@@ -37,12 +37,44 @@
 #     image tag, which would race on the manifest cache, the build-cache
 #     index, and any --output file. Always exclusive.
 #
-# The two namespaces never collide because BuildLock files live under
-# RUNTIME_DIR/locks/build/ while ContainerLock files live directly under
-# RUNTIME_DIR/locks/.
+#   CacheLock — one for the whole download cache. Every command that
+#     writes to the cache, deletes from it or relies on what it holds
+#     staying put -- install (and reset, through it), build, push and
+#     `remove --image` -- holds it shared, so any number of them run side
+#     by side. A layer blob is deleted only by a holder of the exclusive
+#     lock: `clear-cache` in every mode, and the collection of a removed
+#     image's layers (operations/layer_gc.py). Not even a blob that fails
+#     its digest check is deleted under the shared lock: the copy fetched
+#     again replaces it by rename (helpers/docker/cache.py). A build or an install
+#     from an OCI archive has blobs on disk that nothing references
+#     *yet*, and a build names its base image's layers only in the image
+#     it stores last of all, so "no cached image lists this blob" proves
+#     nothing while any of them runs. Held for the whole deletion, the
+#     exclusive lock also keeps a writer from starting halfway through,
+#     which a snapshot of who holds what (busy_locks) cannot.
+#
+#     The exclusive side never waits: a sweep refuses, and a collection
+#     is put off until the cache is free. The shared side may wait a
+#     little (CACHE_WRITER_WAIT): `remove --image` and every writer that
+#     finds removed layers pending take the lock exclusively for the
+#     moment their unlinks last, and a writer starting in that moment
+#     must not fail for it.
+#
+# Each lock lives beside what it protects. ContainerLock files live under
+# RUNTIME_DIR/locks/, with the containers. BuildLock and CacheLock files
+# live under BASE_CACHE_DIR/locks/, with the cache: one cache can serve
+# several runtime directories -- two XDG_DATA_HOME values with one
+# XDG_CACHE_HOME, or two API RuntimeConfigs naming the same cache folder
+# -- and a lock under one RUNTIME_DIR is invisible to commands using
+# another. Build locks used to live there, and so a sweep started in one
+# runtime deleted the unreferenced layers of a build or install running
+# in the other, and two builds of one tag ran side by side.
 #
 # Implementation: POSIX flock(2). Locks are non-blocking — if
-# acquisition fails the command exits immediately.
+# acquisition fails the command exits immediately. The one exception is
+# a CacheLock taken with a `wait`, which retries for that many seconds
+# first (see above); it polls rather than blocks, so it gives up on time
+# and a Ctrl-C reaches it.
 #
 # For 'login' and 'run', which replace the process via os.execvpe(), the
 # lock file descriptor is made inheritable so proot inherits it and the
@@ -56,13 +88,14 @@
 # re-acquisition.
 #
 # Every lock file is addressed as (directory fd, entry name), never as a
-# path. RUNTIME_DIR/locks is guest-writable -- on Termux it sits under the
-# $TERMUX_PREFIX bound read-write into every non-isolated container -- and
-# the names in it are predictable, so open(path, "w") followed a planted
-# `<name>.lock -> /host/file` and truncated that file before flocking
-# anything. O_NOFOLLOW refuses the link instead; since nothing but this
-# module writes here, an entry that is not a plain file was planted, and
-# it is unlinked and the real lock file made in its place. One that will
+# path. RUNTIME_DIR/locks and BASE_CACHE_DIR/locks are guest-writable --
+# on Termux both sit under the $TERMUX_PREFIX bound read-write into every
+# non-isolated container -- and the names in them are predictable, so
+# open(path, "w") followed a planted `<name>.lock -> /host/file` and
+# truncated that file before flocking anything. O_NOFOLLOW refuses the
+# link instead; since nothing but this module writes here, an entry that
+# is not a plain file was planted, and it is unlinked and the real lock
+# file made in its place. One that will
 # not go is one of the two cases that fail closed: a filesystem that
 # cannot hold a lock file at all still proceeds unlocked, as it always
 # has, but a lock this program is being *prevented* from taking must not
@@ -84,23 +117,44 @@ import fcntl
 import hashlib
 import os
 import sys
+import time
 
-from proot_distro import dirfd
-from proot_distro.constants import RUNTIME_DIR
+from proot_distro import dirfd, statedir
+from proot_distro.constants import BASE_CACHE_DIR, RUNTIME_DIR
 from proot_distro.message import crit_error
 
 LOCKS_DIR = os.path.join(RUNTIME_DIR, "locks")
-_BUILD_LOCKS_DIR = os.path.join(LOCKS_DIR, "build")
+# The download cache keeps its locks inside itself (see the header).
+CACHE_LOCKS_DIR = os.path.join(BASE_CACHE_DIR, "locks")
+_BUILD_LOCKS_DIR = os.path.join(CACHE_LOCKS_DIR, "build")
+_CACHE_LOCK_PATH = os.path.join(CACHE_LOCKS_DIR, "cache.lock")
+# Where build locks were kept before they moved to the cache. Only
+# busy_locks() looks there: a build that an older version started must
+# still keep the sweep away after an upgrade.
+_LEGACY_BUILD_LOCKS_DIR = os.path.join(LOCKS_DIR, "build")
 
-# The two lock directories as component lists, relative to RUNTIME_DIR:
-# what the O_NOFOLLOW walk below descends, one level at a time.
-_CONTAINER_PARTS = ("locks",)
-_BUILD_PARTS = ("locks", "build")
+# Each lock directory as (trust root, components below it): what the
+# O_NOFOLLOW walk below descends, one level at a time. The roots are
+# statedir's. On Termux BASE_CACHE_DIR sits under RUNTIME_DIR, so the
+# cache's own `cache` component is part of the walk, not taken on trust.
+_CONTAINER_PLACE = statedir.split_state_path(LOCKS_DIR)
+_CACHE_PLACE = statedir.split_state_path(CACHE_LOCKS_DIR)
+_BUILD_PLACE = statedir.split_state_path(_BUILD_LOCKS_DIR)
+_LEGACY_BUILD_PLACE = statedir.split_state_path(_LEGACY_BUILD_LOCKS_DIR)
 
 # Absolute lock-file paths for which this process currently holds an
 # exclusive flock. Used to make exclusive locking re-entrant within a
 # single invocation.
 _held_exclusive: set = set()
+
+# How long a cache writer retries its shared CacheLock before it reports
+# the cache busy. Long enough for a collection of removed layers, which
+# holds the lock exclusively for a few unlinks, even on slow storage;
+# short enough that a clear-cache sweep, which can take much longer,
+# still gets its refusal in reasonable time.
+CACHE_WRITER_WAIT = 5.0
+# Interval between attempts while waiting.
+_WAIT_STEP = 0.05
 
 
 def container_lock_path(name: str) -> str:
@@ -130,16 +184,18 @@ def _build_lock_path(image_ref: str, arch: str) -> str:
     return os.path.join(_BUILD_LOCKS_DIR, f"{key}.lock")
 
 
-def _locks_dir_fd(parts, create: bool = False):
-    """Open one of the two lock directories. Descriptor, or None.
+def _locks_dir_fd(place, create: bool = False):
+    """Open the lock directory *place* names. Descriptor, or None.
 
-    RUNTIME_DIR is the trust root — the program's own state directory,
-    named the same way every other module names it — and everything below
-    it is walked with O_NOFOLLOW, so a `locks` (or `locks/build`) symlink
-    a guest left behind sends nothing into a host directory. The root
-    itself is still created by name: a first `install` on a machine that
-    has never run this program must not proceed unlocked merely because
-    RUNTIME_DIR does not exist yet.
+    *place* is (trust root, components below it). The root -- RUNTIME_DIR
+    or BASE_CACHE_DIR, the program's own state directories, named the
+    same way every other module names them -- is opened by name, and
+    everything below it is walked with O_NOFOLLOW, so a `locks` (or
+    `locks/build`, or on Termux `cache`) symlink a guest left behind
+    sends nothing into a host directory. The root itself is still
+    created by name: a first `install` on a machine that has never run
+    this program must not proceed unlocked merely because its state
+    directory does not exist yet.
 
     Creating goes level by level so a planted level gets the same
     treatment a planted lock file does — replaced, or refused. Reading
@@ -155,24 +211,25 @@ def _locks_dir_fd(parts, create: bool = False):
     "nothing is held".
     """
     if not create:
-        return _read_locks_dir_fd(parts)
+        return _read_locks_dir_fd(place)
 
+    root, parts = place
     try:
-        os.makedirs(RUNTIME_DIR, exist_ok=True)
+        os.makedirs(root, exist_ok=True)
     except OSError as exc:
         if _is_denied(exc):
-            raise _LockPathDenied(RUNTIME_DIR) from None
+            raise _LockPathDenied(root) from None
         return None
     try:
-        fd = dirfd.opendir(RUNTIME_DIR)
+        fd = dirfd.opendir(root)
     except OSError as exc:
         if _is_denied(exc):
-            raise _LockPathDenied(RUNTIME_DIR) from None
+            raise _LockPathDenied(root) from None
         return None
     try:
         for depth, part in enumerate(parts, 1):
             nxt = _open_lock_subdir(
-                fd, part, os.path.join(RUNTIME_DIR, *parts[:depth]),
+                fd, part, os.path.join(root, *parts[:depth]),
             )
             if nxt is None:
                 return None
@@ -185,8 +242,8 @@ def _locks_dir_fd(parts, create: bool = False):
             os.close(fd)
 
 
-def _read_locks_dir_fd(parts):
-    """Open one of the lock directories without creating anything.
+def _read_locks_dir_fd(place):
+    """Open the lock directory *place* names without creating anything.
 
     None means the directory is simply not there, which is the one shape
     of "no lock is held" a reader may believe. Anything else -- no
@@ -195,20 +252,19 @@ def _read_locks_dir_fd(parts):
     it, so it comes back as LockStateUnknown rather than as an empty
     answer.
     """
+    root, parts = place
     try:
-        root_fd = dirfd.opendir(RUNTIME_DIR)
+        root_fd = dirfd.opendir(root)
     except FileNotFoundError:
         return None
     except OSError:
-        raise LockStateUnknown(RUNTIME_DIR) from None
+        raise LockStateUnknown(root) from None
     try:
         return dirfd.descend_at(root_fd, parts)
     except FileNotFoundError:
         return None
     except OSError:
-        raise LockStateUnknown(
-            os.path.join(RUNTIME_DIR, *parts)
-        ) from None
+        raise LockStateUnknown(os.path.join(root, *parts)) from None
     finally:
         os.close(root_fd)
 
@@ -321,37 +377,45 @@ def _lock_is_held_at(dir_fd: int, name: str, path: str = "") -> bool:
             pass
 
 
-def _probe_locks_dir(parts, held: list) -> None:
-    """Append (path, hint) for every held lock in one lock directory."""
-    dir_fd = _locks_dir_fd(parts)
+def _probe_locks_dir(place, held: list, skip=frozenset()) -> None:
+    """Append (path, hint) for every held lock in one lock directory.
+
+    Paths in *skip* are not probed at all.
+    """
+    dir_fd = _locks_dir_fd(place)
     if dir_fd is None:
         return
+    root, parts = place
     try:
         try:
             names = dirfd.listdir_at(dir_fd)   # already sorted
         except OSError:
-            raise LockStateUnknown(
-                os.path.join(RUNTIME_DIR, *parts)
-            ) from None
+            raise LockStateUnknown(os.path.join(root, *parts)) from None
         for name in names:
             if not name.endswith(".lock"):
                 continue
-            path = os.path.join(RUNTIME_DIR, *parts, name)
+            path = os.path.join(root, *parts, name)
+            if path in skip:
+                continue
             if _lock_is_held_at(dir_fd, name, path):
                 held.append((path, _lock_info_at(dir_fd, name)))
     finally:
         os.close(dir_fd)
 
 
-def busy_locks() -> list:
+def busy_locks(*, ignore_own: bool = False) -> list:
     """Return (lock_path, hint) for every lock another process holds.
 
-    Both namespaces are scanned, so one call covers every command that
-    writes to the download cache: `install` (and `reset`, through it)
-    takes an exclusive ContainerLock, `build` and `push` an exclusive
-    BuildLock. Shared holders — a `login` session, a running `backup` —
-    do not answer the probe and are deliberately absent from the result:
-    they never touch the cache.
+    The container and build namespaces are scanned: `install` (and
+    `reset`, through it) takes an exclusive ContainerLock, `build`,
+    `push` and `remove --image` an exclusive BuildLock. Shared holders —
+    a `login` session, a running `backup` — do not answer the probe and
+    are deliberately absent from the result: they never touch the cache.
+    So are CacheLock's shared holders, which this probe cannot see;
+    whatever deletes blobs takes that lock exclusively instead, and calls
+    this for what the cache lock does not cover: commands of versions
+    that did not take it yet, whose build locks are also looked for where
+    those versions kept them, under RUNTIME_DIR.
 
     The answer is a snapshot by construction. It says nothing about a
     command that starts immediately afterwards, so it is a guard against
@@ -362,10 +426,20 @@ def busy_locks() -> list:
     or an entry this process is not allowed to look at cannot say that
     -- a container is free to chmod either, and the caller deletes on
     the strength of the answer.
+
+    The probe opens each file afresh, and flock(2) conflicts between
+    two descriptions of one file even in one process, so an exclusive
+    lock this process holds itself answers like anybody else's. With
+    *ignore_own* those are left out: the collection of removed layers
+    runs inside `reset` (through install), whose own container lock
+    says nothing about the cache. The sweeps keep the default, and the
+    tests that stand in for another process with a lock taken in this
+    one rely on that.
     """
+    skip = frozenset(_held_exclusive) if ignore_own else frozenset()
     held = []
-    for parts in (_CONTAINER_PARTS, _BUILD_PARTS):
-        _probe_locks_dir(parts, held)
+    for place in (_CONTAINER_PLACE, _BUILD_PLACE, _LEGACY_BUILD_PLACE):
+        _probe_locks_dir(place, held, skip)
     return held
 
 
@@ -390,8 +464,8 @@ class LockStateUnknown(Exception):
 
     "Nothing is held" and "this process is not allowed to look" are
     different answers, and only the first is safe to act on: the caller
-    (clear-cache's orphan sweep) is about to delete blobs on the strength
-    of no build being in progress.
+    (clear-cache, or the collection of a removed image's layers) is
+    about to delete blobs on the strength of no build being in progress.
     """
 
 
@@ -504,12 +578,36 @@ def _drop_planted(dir_fd: int, name: str) -> bool:
         return False
 
 
+def _names_live_process(fh) -> bool:
+    """True when the lock file *fh* opens with a line naming a live PID.
+
+    Read through the holder's own handle. The content is whatever was
+    last written there, a guest's included, so a line that does not
+    parse names nobody.
+    """
+    fh.seek(0)
+    try:
+        line = fh.readline(256).split(None, 1)
+    except ValueError:              # not UTF-8: names nobody either
+        return False
+    if not line:
+        return False
+    try:
+        pid = int(line[0])
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+    except (OSError, ValueError, OverflowError):
+        return False
+    return True
+
+
 class _FlockBase:
     """Shared flock(2) machinery for the lock classes below.
 
-    Subclasses set self._lock_path (absolute), self._dir_parts (its
-    directory as components below RUNTIME_DIR), self._label (the noun
-    used in the conflict error, e.g. 'container' or 'image'), and
+    Subclasses set self._lock_path (absolute), self._place (its
+    directory as (trust root, components below it)), self._label (the
+    noun used in the conflict error, e.g. 'container' or 'image'), and
     self._display (the resource identifier shown to the user).
     """
 
@@ -527,15 +625,32 @@ class _FlockBase:
         self._disowned = False
         self._hostile = ""
         self._denied = ""
+        # Seconds acquire() keeps retrying a lock someone else holds.
+        self._wait = 0.0
         # Subclasses populate these before acquire() is called.
         self._lock_path: str = ""
-        self._dir_parts: tuple = _CONTAINER_PARTS
+        self._place: tuple = _CONTAINER_PLACE
         self._label: str = "resource"
         self._display: str = ""
 
     @property
     def lock_path(self) -> str:
         return self._lock_path
+
+    def inheritable_fd(self):
+        """Return the held descriptor that a session must inherit, or None.
+
+        Detached sessions cross an exec-based launcher before the existing
+        daemonization fork. Unlike fork, subprocess launch closes every file
+        descriptor not named explicitly, so the launcher needs the descriptor
+        number in order to preserve this lock into proot.
+        """
+        if self._fd is None:
+            return None
+        try:
+            return self._fd.fileno()
+        except (OSError, ValueError):
+            return None
 
     def holder_hint(self) -> str:
         """Parenthesised note naming the lock's holder, or ''.
@@ -545,7 +660,7 @@ class _FlockBase:
         to a guess.
         """
         try:
-            dir_fd = _locks_dir_fd(self._dir_parts)
+            dir_fd = _locks_dir_fd(self._place)
         except LockStateUnknown:
             return ""
         if dir_fd is None:
@@ -592,7 +707,7 @@ class _FlockBase:
             return True
 
         try:
-            dir_fd = _locks_dir_fd(self._dir_parts, create=True)
+            dir_fd = _locks_dir_fd(self._place, create=True)
             if dir_fd is None:
                 return True  # Cannot create locks dir; proceed unlocked.
             try:
@@ -622,33 +737,64 @@ class _FlockBase:
             except OSError:
                 pass
 
-        lock_op = (
-            (fcntl.LOCK_EX if self._exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
-        )
         try:
-            fcntl.flock(fd.fileno(), lock_op)
-        except OSError as exc:
+            taken = self._flock_waiting(fd)
+        except BaseException:
             fd.close()
-            if exc.errno in (errno.EACCES, errno.EAGAIN):
-                return False
-            return True  # Filesystem does not support flock; proceed unlocked.
+            raise
+        if taken is not True:
+            fd.close()
+            # False: held by someone else. None: the filesystem does not
+            # support flock, so proceed unlocked.
+            return taken is None
 
         # Record PID + command in the file for diagnostic purposes. The
         # truncation happens *after* the flock, not as part of opening
         # the file: a process that loses the race must leave the holder's
         # line intact, or the conflict it is about to report names nobody.
+        # A shared holder leaves a live peer's line alone for the same
+        # reason: `remove --image` takes the cache lock shared and then
+        # tries it exclusively, and the build that refuses it was named
+        # by nobody once the removal had written its own line over it.
         try:
-            fd.seek(0)
-            fd.truncate()
-            fd.write(f"{os.getpid()} {self._command}\n")
-            fd.flush()
-        except OSError:
+            if self._exclusive or not _names_live_process(fd):
+                fd.seek(0)
+                fd.truncate()
+                fd.write(f"{os.getpid()} {self._command}\n")
+                fd.flush()
+        except (OSError, ValueError):
             pass
 
         self._fd = fd
         if self._exclusive:
             _held_exclusive.add(self._lock_path)
         return True
+
+    def _flock_waiting(self, fd):
+        """flock *fd*, retrying for self._wait seconds while it is held.
+
+        True once taken, False when still held by someone else when the
+        time is up, None when the filesystem does not do flock at all.
+        Polls with LOCK_NB rather than blocking, so the wait ends on
+        time and a Ctrl-C lands in the sleep.
+        """
+        lock_op = (
+            (fcntl.LOCK_EX if self._exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
+        )
+        deadline = None
+        while True:
+            try:
+                fcntl.flock(fd.fileno(), lock_op)
+                return True
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    return None
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + self._wait
+            if now >= deadline:
+                return False
+            time.sleep(min(_WAIT_STEP, deadline - now))
 
     def disown(self) -> None:
         """Keep the lock held after this process drops its handle.
@@ -731,7 +877,7 @@ class ContainerLock(_FlockBase):
             inheritable=inheritable,
         )
         self._lock_path = container_lock_path(name)
-        self._dir_parts = _CONTAINER_PARTS
+        self._place = _CONTAINER_PLACE
         self._label = "container"
         self._display = name
 
@@ -759,6 +905,39 @@ class BuildLock(_FlockBase):
     ) -> None:
         super().__init__(exclusive=True, command=command, inheritable=False)
         self._lock_path = _build_lock_path(image_ref, arch)
-        self._dir_parts = _BUILD_PARTS
+        self._place = _BUILD_PLACE
         self._label = "image"
         self._display = f"{image_ref} ({arch})"
+
+
+class CacheLock(_FlockBase):
+    """Advisory lock on the download cache as a whole.
+
+    Shared by every command that writes to the cache, deletes from it or
+    needs what it holds to stay put while it works; exclusive for
+    whatever deletes layer blobs -- clear-cache, and the collection of a
+    removed image's layers -- which must not run while anything is
+    adding blobs that are not referenced yet or using blobs it has not
+    referenced yet. See the header for why it lives in the cache rather
+    than in RUNTIME_DIR.
+
+    *wait* is how many seconds acquire() retries while another process
+    holds the lock; writers pass CACHE_WRITER_WAIT (see the header).
+
+    Usage as context manager::
+
+        with CacheLock(exclusive=False, command="install"):
+            ...download layers into the cache...
+    """
+
+    def __init__(
+        self, exclusive: bool, command: str = "", wait: float = 0.0,
+    ) -> None:
+        super().__init__(
+            exclusive=exclusive, command=command, inheritable=False,
+        )
+        self._wait = max(0.0, float(wait))
+        self._lock_path = _CACHE_LOCK_PATH
+        self._place = _CACHE_PLACE
+        self._label = "image cache"
+        self._display = BASE_CACHE_DIR

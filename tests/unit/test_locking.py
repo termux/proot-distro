@@ -11,6 +11,8 @@
 import fcntl
 import os
 
+import pytest
+
 from proot_distro import locking
 from proot_distro.locking import ContainerLock
 
@@ -84,3 +86,116 @@ def test_build_lock_key_accepts_a_lone_surrogate():
     assert os.path.basename(ordinary) == hashlib.sha256(
         b"reg.example/img:1_x86_64"
     ).hexdigest()[:16] + ".lock"
+
+
+# ----- CacheLock: a writer's bounded wait ----------------------------------
+
+def _hold_cache_exclusively():
+    """flock the cache lock file through a handle of its own; return it."""
+    probe = locking.CacheLock(exclusive=False)
+    assert probe.acquire()          # creates the file and its directory
+    probe.release()
+    fd = os.open(probe.lock_path, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+def test_a_cache_writer_waits_for_a_short_exclusive_hold():
+    import threading
+    import time
+
+    fd = _hold_cache_exclusively()
+    threading.Timer(0.3, os.close, (fd,)).start()
+    writer = locking.CacheLock(exclusive=False, command="install", wait=5)
+    started = time.monotonic()
+    try:
+        assert writer.acquire() is True
+    finally:
+        writer.release()
+    assert 0.2 < time.monotonic() - started < 5
+
+
+def test_a_cache_writer_gives_up_when_its_wait_is_over():
+    import time
+
+    fd = _hold_cache_exclusively()
+    try:
+        writer = locking.CacheLock(
+            exclusive=False, command="install", wait=0.3,
+        )
+        started = time.monotonic()
+        assert writer.acquire() is False
+        assert time.monotonic() - started >= 0.3
+        # And without a wait it does not wait at all.
+        started = time.monotonic()
+        assert locking.CacheLock(exclusive=False).acquire() is False
+        assert time.monotonic() - started < 0.2
+    finally:
+        os.close(fd)
+
+
+def test_a_wait_cut_short_by_ctrl_c_leaves_no_descriptor(monkeypatch):
+    fd = _hold_cache_exclusively()
+    before = set(os.listdir("/proc/self/fd"))
+
+    def interrupted(_seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(locking.time, "sleep", interrupted)
+    writer = locking.CacheLock(exclusive=False, wait=5)
+    try:
+        try:
+            writer.acquire()
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("the wait swallowed the interrupt")
+        assert set(os.listdir("/proc/self/fd")) <= before
+    finally:
+        os.close(fd)
+
+
+# ----- busy_locks: this process's own locks --------------------------------
+
+def test_busy_locks_can_leave_out_this_process_own_locks():
+    with ContainerLock("box", exclusive=True, command="reset"):
+        held = [path for path, _hint in locking.busy_locks()]
+        assert locking.container_lock_path("box") in held
+        assert locking.busy_locks(ignore_own=True) == []
+
+
+# ----- who the lock file names ----------------------------------------------
+
+def _line(path):
+    with open(path) as fh:
+        return fh.readline().split()
+
+
+def test_a_shared_holder_keeps_a_live_holder_named():
+    # The first writer's line must survive a second shared holder, or a
+    # refusal reported meanwhile names the wrong command.
+    first = locking.CacheLock(exclusive=False, command="build")
+    assert first.acquire()
+    try:
+        second = locking.CacheLock(exclusive=False, command="remove")
+        assert second.acquire()
+        second.release()
+        assert _line(first.lock_path) == [str(os.getpid()), "build"]
+    finally:
+        first.release()
+
+
+@pytest.mark.parametrize("content", [
+    "999999999 gone\n", "not-a-pid x\n", "-1 x\n", "", "\udcff\n",
+])
+def test_a_shared_holder_replaces_a_line_naming_nobody(content):
+    path = locking.CacheLock(exclusive=False).lock_path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", errors="surrogateescape") as fh:
+        fh.write(content)
+    lock = locking.CacheLock(exclusive=False, command="install")
+    assert lock.acquire()
+    try:
+        assert _line(path) == [str(os.getpid()), "install"]
+    finally:
+        lock.release()
