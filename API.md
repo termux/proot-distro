@@ -18,7 +18,8 @@ Each call except `search` runs its work in a short-lived Python process
   embedded applications whose `sys.executable` is not one cannot use the
   API.
 
-Ready-to-run scripts are in [`samples/`](samples/README.md).
+Ready-to-run scripts are in [`samples/`](samples/README.md). The guided
+tour, `samples/tour.py`, runs most of this guide step by step.
 
 ## Contents
 

@@ -201,7 +201,9 @@ except ProotDistroError as exc:
 ```
 
 * Full guide: [`API.md`](API.md).
-* Ready-to-run examples: [`samples/`](samples/README.md).
+* Ready-to-run examples: [`samples/`](samples/README.md). Start with the
+  guided tour, which never touches your containers:
+  `python samples/tour.py`.
 
 ---
 

@@ -14,7 +14,7 @@ MANIFEST.in              Extra source-distribution files
 README.md                User reference (not technical docs)
 API.md                   User guide for the Python API (proot_distro.api)
 SECURITY.md              Points to Termux's vulnerability policy
-samples/                 Documented Python API example scripts
+samples/                 Python API example scripts, one file each
 proot_distro/            The package (see below)
   completions/           bash / zsh / fish completion scripts
 tests/                   unit/, integration/, security/, compatibility/,
@@ -431,5 +431,11 @@ command.
   `require_complete_body` so a truncated body is an error.
 - **Anything that writes under a state directory.** Go through `statedir`,
   `dirfd` and `atomic`, never `os.makedirs` or `open` on a composed path.
+- **A public API method.** Use it in a sample and add it to the coverage
+  table in `samples/README.md`; `tests/unit/test_sample_coverage.py` fails
+  until both are done. Samples are single files that share a preamble,
+  which `test_sample_preamble.py` keeps identical; `test_samples.py` (fakes
+  checked against the real signatures) and
+  `integration/test_samples_e2e.py` (real workers) run them.
 - **A bug or security fix.** Add a regression test, or for security an
   exploit attempt under `tests/security/`.
