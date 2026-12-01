@@ -10,10 +10,12 @@ them.
 
 import hashlib
 import importlib.util
+import io
 import json
 import re
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -253,6 +255,23 @@ def test_build_image(tmp_path, capfd):
     assert [image.reference for image in ProotDistro().list_images()] == [
         "e2e/app:1",
     ]
+
+
+def test_build_image_in_a_pipeline(tmp_path):
+    context = build_context(tmp_path)
+
+    built = _sample_process(
+        "build_image", str(context), "--tag", "e2e/piped:1",
+        "--dockerfile", "-", "--output", "-",
+        input=b"FROM scratch\nCOPY rootfs/ /\n",
+    )
+
+    assert built.returncode == 0, built.stderr
+    with tarfile.open(fileobj=io.BytesIO(built.stdout)) as archive:
+        names = archive.getnames()
+    assert "oci-layout" in names and "index.json" in names
+    assert b"Built e2e/piped:1" in built.stderr
+    assert b"Streamed an OCI archive to standard output." in built.stderr
 
 
 def test_build_image_into_separate_storage(tmp_path, capfd):

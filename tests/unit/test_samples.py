@@ -1548,3 +1548,190 @@ def test_stream_archives_says_when_a_restore_replaced_a_container(
     assert "Replaced the existing container demo from 12 bytes." in (
         capsys.readouterr().out
     )
+
+
+def _build_api(record, *, write=None):
+    """A build that records its options and may write to its outputs."""
+
+    class Api:
+        def __init__(self, _config, *, event_handler, credential_provider):
+            record["provider"] = credential_provider
+            event_handler(OperationEvent("build", EventKind.INFO, "step 1/2"))
+
+        def build(self, context, **options):
+            record["options"] = options
+            for output in options["outputs"]:
+                if write is not None and not isinstance(output, Path):
+                    output.write(write)
+            return SimpleNamespace(
+                images=(SimpleNamespace(
+                    reference="app:1", identifier="id", size_bytes=7,
+                    layer_count=1,
+                ),),
+                outputs=tuple(
+                    None if not isinstance(output, Path) else str(output)
+                    for output in options["outputs"]
+                ),
+                installed_container=None,
+            )
+    return Api
+
+
+def test_build_image_reads_the_dockerfile_from_standard_input(
+    monkeypatch, tmp_path,
+):
+    module = _load("build_image")
+    record = {}
+    stdin = _Stdio(b"FROM scratch\n")
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(module, "ProotDistro", _facade(_build_api(record)))
+
+    assert module.main([str(tmp_path), "--tag", "app:1",
+                        "--dockerfile", "-"]) == 0
+    assert record["options"]["dockerfile"] is stdin.buffer
+
+
+def test_build_image_streams_the_archive_to_standard_output(
+    monkeypatch, tmp_path, capsys,
+):
+    module = _load("build_image")
+    record = {}
+    stdout = _Stdio()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(module, "ProotDistro",
+                        _facade(_build_api(record, write=b"oci-archive")))
+
+    assert module.main([str(tmp_path), "--tag", "app:1", "--output", "-",
+                        "--output", str(tmp_path / "copy.oci.tar")]) == 0
+    assert stdout.buffer.getvalue() == b"oci-archive"
+    # Events and results went to standard error, out of the archive's way.
+    assert stdout.text == []
+    err = capsys.readouterr().err
+    assert "[build] info: step 1/2" in err
+    assert "Streamed an OCI archive to standard output." in err
+    assert f"Exported {tmp_path / 'copy.oci.tar'}." in err
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--output", "-", "--output", "-"], "only once"),
+    (["--output", "-"], "Refusing to write an OCI archive to a terminal"),
+])
+def test_build_image_refuses_unusable_standard_output(
+    monkeypatch, tmp_path, capsys, argv, message,
+):
+    module = _load("build_image")
+    monkeypatch.setattr(sys, "stdout", _Stdio(tty=True))
+    monkeypatch.setattr(module, "ProotDistro", _facade(_FailingApi))
+
+    assert module.main([str(tmp_path), "--tag", "app:1", *argv]) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_build_image_reports_a_reader_that_stopped_early(
+    monkeypatch, tmp_path, capsys,
+):
+    module = _load("build_image")
+    discarded = []
+
+    class ClosedPipe(io.BytesIO):
+        def write(self, data):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(sys, "stdout", _Stdio(buffer=ClosedPipe()))
+    monkeypatch.setattr(module, "_discard_stdout",
+                        lambda: discarded.append(True))
+    monkeypatch.setattr(module, "ProotDistro",
+                        _facade(_build_api({}, write=b"oci")))
+
+    assert module.main([str(tmp_path), "--tag", "app:1",
+                        "--output", "-"]) == 1
+    assert discarded == [True]
+    err = capsys.readouterr().err
+    assert "closed by the program reading it" in err
+    assert "Traceback" not in err
+
+
+def _prompting(monkeypatch, module, answers):
+    prompts = []
+
+    def ask(prompt):
+        prompts.append(prompt)
+        answer = answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(module, "_have_terminal", lambda: True)
+    monkeypatch.setattr(module.getpass, "getpass", ask)
+    return prompts
+
+
+def test_build_image_asks_for_a_password_only_when_its_registry_asks(
+    monkeypatch, tmp_path,
+):
+    module = _load("build_image")
+    record = {}
+    prompts = _prompting(monkeypatch, module, ["s3cret"])
+    monkeypatch.setattr(module, "ProotDistro", _facade(_build_api(record)))
+
+    assert module.main([str(tmp_path), "--tag", "app:1",
+                        "--login", "GHCR.io=me"]) == 0
+    provide = record["provider"]
+    # Nothing is asked up front, nor for another registry.
+    assert prompts == []
+    assert provide(CredentialRequest("docker.io", "library/alpine",
+                                     "build")) is None
+    assert prompts == []
+
+    first = provide(CredentialRequest("ghcr.io", "me/app", "build"))
+    again = provide(CredentialRequest("ghcr.io", "me/other", "build"))
+
+    assert prompts == ["Password for me at ghcr.io: "]
+    assert (first.username, first.password, first.registry) == (
+        "me", "s3cret", "ghcr.io",
+    )
+    assert again is first
+
+
+def test_build_image_login_knows_docker_hub_by_its_other_names(
+    monkeypatch, tmp_path,
+):
+    module = _load("build_image")
+    record = {}
+    prompts = _prompting(monkeypatch, module, ["token", EOFError()])
+    monkeypatch.setattr(module, "ProotDistro", _facade(_build_api(record)))
+
+    assert module.main([str(tmp_path), "--tag", "app:1",
+                        "--login", "index.docker.io=me",
+                        "--login", "ghcr.io=you"]) == 0
+    provide = record["provider"]
+
+    hub = provide(CredentialRequest("docker.io", "me/app", "build"))
+    assert (hub.registry, hub.password) == ("docker.io", "token")
+    # Ctrl-D at the prompt: no password, so the request goes anonymous.
+    assert provide(CredentialRequest("ghcr.io", "you/app", "build")) is None
+    assert len(prompts) == 2
+
+
+@pytest.mark.parametrize("argv, environment, terminal, message", [
+    (["--login", "ghcr.io=me"], {}, False, "needs a terminal"),
+    (["--login", "ghcr.io"], {}, True, "REGISTRY=USER"),
+    (["--login", "ghcr.io=a", "--login", "GHCR.IO=b"], {}, True,
+     "more than once"),
+    (["--login", "ghcr.io=me"], {
+        "PD_SAMPLE_REGISTRY": "ghcr.io",
+        "PD_SAMPLE_REGISTRY_USERNAME": "me",
+        "PD_SAMPLE_REGISTRY_TOKEN": "t",
+    }, True, "either"),
+])
+def test_build_image_refuses_unusable_logins(
+    monkeypatch, tmp_path, capsys, argv, environment, terminal, message,
+):
+    module = _load("build_image")
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(module, "_have_terminal", lambda: terminal)
+    monkeypatch.setattr(module, "ProotDistro", _facade(_FailingApi))
+
+    assert module.main([str(tmp_path), "--tag", "app:1", *argv]) == 2
+    assert message in capsys.readouterr().err

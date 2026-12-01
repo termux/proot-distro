@@ -31,12 +31,26 @@ Examples::
     python samples/build_image.py ./context --tag example/app:1 \
         --build-arg VERSION=1 --output app.oci.tar --install-as app-test
     python samples/build_image.py ./context --tag registry.example/app:1 \
-        --push --cancel-after 300
+        --push --cancel-after 300 --login registry.example=me
 
-Optional registry credentials are loaded only when all of these variables are
-set: ``PD_SAMPLE_REGISTRY``, ``PD_SAMPLE_REGISTRY_USERNAME``, and
-``PD_SAMPLE_REGISTRY_TOKEN``. The provider returns the secret only for an exact
-registry-name match. Secrets are not accepted as command-line arguments.
+``--dockerfile -`` reads the Dockerfile from standard input, and
+``--output -`` writes an uncompressed OCI archive to standard output, so a
+build can sit in a pipeline. Messages then go to standard error::
+
+    printf 'FROM scratch\nCOPY rootfs/ /\n' |
+        python samples/build_image.py ./context --tag app:1 \
+        --dockerfile - --output - | gzip > app.oci.tar.gz
+
+Registry credentials come from one of two credential providers; secrets are
+never accepted as command-line arguments:
+
+* ``--login REGISTRY=USER`` asks for that user's password on the terminal,
+  and only when an operation is about to authenticate with that registry.
+* The variables ``PD_SAMPLE_REGISTRY``, ``PD_SAMPLE_REGISTRY_USERNAME`` and
+  ``PD_SAMPLE_REGISTRY_TOKEN`` supply a token for one registry. All three
+  must be set.
+
+Either provider answers only for the registry it was given.
 
 Supplying ``--runtime-dir`` and ``--cache-dir`` creates an isolated
 ``RuntimeConfig``. Both are required together. Without them, the script uses
@@ -48,12 +62,13 @@ API's atomic publication behavior.
 """
 
 import argparse
+import getpass
 import math
 import os
 from pathlib import Path
 import sys
 import threading
-from typing import Callable, Dict, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, TextIO
 
 # --- Sample preamble: the same in every sample, a test keeps it so. ---
 # Run from a source checkout, a sample imports the package beside it, so it
@@ -85,6 +100,7 @@ if API_VERSION.split(".")[0] != "1":
 # --- End of the sample preamble. ---
 
 from proot_distro.api import (
+    CredentialProvider,
     CredentialRequest,
     EventKind,
     OperationCancelledError,
@@ -110,26 +126,32 @@ def _clean(text: object) -> str:
     )
 
 
-def show_event(event: OperationEvent) -> None:
-    """Render structured events without parsing their display messages."""
-    # operation and phase are stable structured fields. message is intended
-    # for display and should not be parsed to infer progress.
-    context = "/".join(value for value in (event.operation, event.phase) if value)
-    message = _clean(event.message)
-    if event.kind is EventKind.PROGRESS and event.current is not None:
-        progress = str(event.current)
-        if event.total is not None:
-            progress += f"/{event.total}"
-        if event.unit:
-            progress += f" {event.unit}"
-        print(f"[{context}] {progress}: {message}", flush=True)
-    else:
-        print(f"[{context}] {event.kind.value}: {message}", flush=True)
+def event_printer(out: TextIO) -> Callable[[OperationEvent], None]:
+    """Return an event handler that writes to *out*."""
+
+    def show_event(event: OperationEvent) -> None:
+        """Render structured events without parsing their display messages."""
+        # operation and phase are stable structured fields. message is
+        # intended for display and should not be parsed to infer progress.
+        context = "/".join(
+            value for value in (event.operation, event.phase) if value
+        )
+        message = _clean(event.message)
+        if event.kind is EventKind.PROGRESS and event.current is not None:
+            progress = str(event.current)
+            if event.total is not None:
+                progress += f"/{event.total}"
+            if event.unit:
+                progress += f" {event.unit}"
+            print(f"[{context}] {progress}: {message}", file=out, flush=True)
+        else:
+            print(f"[{context}] {event.kind.value}: {message}", file=out,
+                  flush=True)
+
+    return show_event
 
 
-def credentials_from_environment() -> Optional[
-    Callable[[CredentialRequest], Optional[RegistryCredentials]]
-]:
+def credentials_from_environment() -> Optional[CredentialProvider]:
     """Create a one-registry credential provider, or return ``None``."""
     registry = os.environ.get("PD_SAMPLE_REGISTRY")
     username = os.environ.get("PD_SAMPLE_REGISTRY_USERNAME")
@@ -155,6 +177,71 @@ def credentials_from_environment() -> Optional[
         if request.registry == credentials.registry:
             return credentials
         return None
+
+    return provide
+
+
+def _have_terminal() -> bool:
+    """Whether the controlling terminal can be opened to ask a question."""
+    try:
+        descriptor = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return False
+    os.close(descriptor)
+    return True
+
+
+def credentials_by_prompt(logins: Sequence[str]) -> Optional[CredentialProvider]:
+    """Create a provider that asks for a password once it is needed.
+
+    *logins* are REGISTRY=USER strings. The API asks a provider only when
+    an operation is about to authenticate with a registry, so a build
+    whose registries all let it in anonymously never asks, and nothing
+    secret is typed in advance or kept in shell history. Each registry is
+    asked once per run.
+    """
+    if not logins:
+        return None
+    # getpass talks to the terminal itself. Without one it would fall back
+    # to standard input, which may be carrying the Dockerfile.
+    if not _have_terminal():
+        raise ValueError("--login needs a terminal to ask for the password")
+    users: Dict[str, str] = {}
+    for login in logins:
+        registry, separator, username = login.partition("=")
+        if not separator or not registry or not username:
+            raise ValueError(f"--login must be REGISTRY=USER: {login!r}")
+        # RegistryCredentials stores a registry the way requests name it:
+        # lowercase, and docker.io for Docker Hub's other spellings. One
+        # made with a placeholder password checks both names now and gives
+        # the spelling to compare requests with.
+        key = RegistryCredentials(
+            username, "placeholder", registry=registry,
+        ).registry
+        if key in users:
+            raise ValueError(f"--login names {key} more than once")
+        users[key] = username
+    answers: Dict[str, Optional[RegistryCredentials]] = {}
+
+    def provide(request: CredentialRequest) -> Optional[RegistryCredentials]:
+        username = users.get(request.registry)
+        if username is None:
+            return None
+        if request.registry not in answers:
+            try:
+                password = getpass.getpass(
+                    f"Password for {username} at "
+                    f"{_clean(request.registry)}: "
+                )
+            except EOFError:
+                password = ""
+            # No password typed: go on anonymously; the registry decides.
+            answers[request.registry] = (
+                RegistryCredentials(
+                    username, password, registry=request.registry,
+                ) if password else None
+            )
+        return answers[request.registry]
 
     return provide
 
@@ -185,7 +272,10 @@ def _parser() -> argparse.ArgumentParser:
         required=True,
         help="image tag; repeat to create multiple tags",
     )
-    parser.add_argument("--dockerfile", type=Path, help="alternate Dockerfile")
+    parser.add_argument(
+        "--dockerfile",
+        help="alternate Dockerfile, or - to read it from standard input",
+    )
     parser.add_argument(
         "--build-arg",
         action="append",
@@ -197,9 +287,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output",
         action="append",
-        type=Path,
         default=[],
-        help="new OCI archive path; repeat as needed",
+        help="new OCI archive path, or - for standard output; repeat as "
+        "needed",
     )
     parser.add_argument("--install-as", help="also install this container name")
     parser.add_argument("--architecture", help="target image architecture")
@@ -214,6 +304,13 @@ def _parser() -> argparse.ArgumentParser:
         "--allow-insecure",
         action="store_true",
         help="allow plain HTTP for an explicitly configured registry",
+    )
+    parser.add_argument(
+        "--login",
+        action="append",
+        default=[],
+        metavar="REGISTRY=USER",
+        help="ask for USER's password when REGISTRY wants one; repeatable",
     )
     parser.add_argument("--runtime-dir", type=Path, help="isolated runtime root")
     parser.add_argument("--cache-dir", type=Path, help="isolated cache root")
@@ -238,6 +335,23 @@ def _config(args: argparse.Namespace) -> Optional[RuntimeConfig]:
     return None
 
 
+def _discard_stdout() -> None:
+    """Point standard output at /dev/null after its reader went away.
+
+    Bytes the failed write left in Python's buffer would otherwise be
+    flushed again at exit, and fail again, with an "Exception ignored"
+    report.
+    """
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (OSError, ValueError):
+        pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Build and optionally push, returning a process-style status code."""
     args = _parser().parse_args(argv)
@@ -246,21 +360,52 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ):
         print("--cancel-after must be finite and not negative", file=sys.stderr)
         return 2
+    # With --output -, standard output carries the archive, and every
+    # message a person reads goes to standard error instead.
+    streamed = args.output.count("-")
+    if streamed > 1:
+        print("--output - can be given only once", file=sys.stderr)
+        return 2
+    if streamed and sys.stdout.isatty():
+        print("Refusing to write an OCI archive to a terminal. Redirect "
+              "standard output to a file or a pipe.", file=sys.stderr)
+        return 2
+    out = sys.stderr if streamed else sys.stdout
 
     try:
         build_args = _build_args(args.build_arg)
         config = _config(args)
-        provider = credentials_from_environment()
+        from_environment = credentials_from_environment()
+        by_prompt = credentials_by_prompt(args.login)
+        if from_environment is not None and by_prompt is not None:
+            raise ValueError(
+                "use either the PD_SAMPLE_REGISTRY variables or --login"
+            )
         # Event and credential callbacks run synchronously in this caller's
         # thread. Stateful work itself is isolated by the API's worker process.
         pd = ProotDistro(
             config,
-            event_handler=show_event,
-            credential_provider=provider,
+            event_handler=event_printer(out),
+            credential_provider=from_environment or by_prompt,
         )
     except (ProotDistroError, ValueError) as exc:
         print(f"configuration failed: {_clean(exc)}", file=sys.stderr)
         return 2
+
+    # "-" stands for a standard stream. The API reads and writes it like
+    # any binary stream, and never closes it.
+    outputs: List[object] = [
+        sys.stdout.buffer if output == "-" else Path(output)
+        for output in args.output
+    ]
+    dockerfile: Optional[object] = None
+    if args.dockerfile == "-":
+        if sys.stdin.isatty():
+            print("Reading the Dockerfile from standard input; end it with "
+                  "Ctrl-D.", file=sys.stderr)
+        dockerfile = sys.stdin.buffer
+    elif args.dockerfile is not None:
+        dockerfile = Path(args.dockerfile)
 
     # threading.Event satisfies the API's structural CancellationToken
     # protocol because it supplies is_set(). The timer only requests
@@ -277,28 +422,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # values become a list of requested OCI archives.
         result = pd.build(
             args.context,
-            dockerfile=args.dockerfile,
+            dockerfile=dockerfile,
             tags=args.tag,
             build_args=build_args,
             architecture=args.architecture,
             target=args.target,
-            outputs=args.output,
+            outputs=outputs,
             install_as=args.install_as,
             no_cache=args.no_cache,
             cancel_event=cancel,
         )
+        if streamed:
+            # The API does not flush caller-owned streams.
+            sys.stdout.buffer.flush()
         for image in result.images:
             print(
                 f"Built {image.reference or image.identifier} "
-                f"({image.size_bytes} bytes, {image.layer_count} layers)."
+                f"({image.size_bytes} bytes, {image.layer_count} layers).",
+                file=out,
             )
         for output in result.outputs:
-            # A None entry denotes a caller-owned stream output. This sample
-            # supplies paths only, but handles the complete result contract.
-            if output is not None:
-                print(f"Exported {output}.")
+            # A None entry denotes a caller-owned stream output.
+            if output is None:
+                print("Streamed an OCI archive to standard output.", file=out)
+            else:
+                print(f"Exported {output}.", file=out)
         if result.installed_container is not None:
-            print(f"Installed {result.installed_container.name}.")
+            print(f"Installed {result.installed_container.name}.", file=out)
 
         if args.push:
             # Pushing is intentionally separate from building. A successful
@@ -313,8 +463,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 digest = _clean(pushed.manifest_digest or "digest unavailable")
                 print(
                     f"Pushed {pushed.registry}/{pushed.repository}:{pushed.tag} "
-                    f"as {digest}; uploaded {pushed.bytes_uploaded} bytes."
+                    f"as {digest}; uploaded {pushed.bytes_uploaded} bytes.",
+                    file=out,
                 )
+    except BrokenPipeError:
+        # The program reading standard output exited before the end.
+        _discard_stdout()
+        print("build failed: standard output was closed by the program "
+              "reading it.", file=sys.stderr)
+        return 1
     except OperationCancelledError as exc:
         print(f"{exc.operation or 'operation'} cancelled: {_clean(exc)}",
               file=sys.stderr)

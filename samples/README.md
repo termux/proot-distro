@@ -57,7 +57,7 @@ inline comments before adapting them for an application.
 | `list_resources.py` | Container, image, and session inventories; optional Docker Hub search; immutable result records; JSON output with `--json`; typed errors. |
 | `install_and_run.py` | Image installation, command inspection, foreground sessions, captured output, timeouts, and optional cleanup. |
 | `stream_archives.py` | Caller-owned binary streams, streamed backup and restore (also through pipes with `-`), checksums, and partial-output cleanup. |
-| `build_image.py` | Builds, structured events, cancellation, build arguments, isolated storage, credential providers, and optional pushes. |
+| `build_image.py` | Builds, structured events, cancellation, build arguments, isolated storage, two credential providers (one asks on demand), a Dockerfile from standard input and an archive to standard output, and optional pushes. |
 | `container_manager_tui.py` | A complete interactive terminal interface for listing, installing, removing, and opening shells in containers. |
 
 The TUI sample uses Python's standard-library `curses` module and has no extra
@@ -100,9 +100,11 @@ Catch specific subclasses when what to do next depends on the failure.
 `AlreadyExistsError`, `NotFoundError`, `NetworkError` and others one by one
 and print a hint. Choose handlers by class, never by message text.
 
-Registry secrets used by `build_image.py` are read from environment variables,
-not command-line arguments. This keeps them out of process listings and shell
-history. See that script's module docstring for the variable names.
+`build_image.py` never takes a registry secret as a command-line argument,
+which would show it in process listings and shell history. With
+`--login REGISTRY=USER` it asks for the password on the terminal, and only
+when that registry asks for it. It can also read a token from environment
+variables; see the script's module docstring for their names.
 
 Do not pass secrets with `--build-arg`: build arguments are visible to `RUN`
 steps and may end up in image history.
