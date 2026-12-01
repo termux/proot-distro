@@ -409,8 +409,8 @@ def _usable_cached_layers(layers: list) -> dict:
     """Return ``{digest: fd}`` for every layer blob already usable.
 
     Usable means present *and* hashing to its own digest. A blob that
-    fails is dropped by open_verified_layer(), so it is simply absent
-    here and gets downloaded again like any other missing layer.
+    fails is left out by open_verified_layer(), so it gets downloaded
+    again like any missing layer, and the download replaces it.
 
     Deciding this once per pull, before the first apply, is what keeps
     the cost at one hash per blob: the "is it all cached?" question and

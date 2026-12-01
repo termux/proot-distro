@@ -122,8 +122,8 @@ def do_run(engine, instr):
         hit = cache_lookup(recipe)
         if hit is not None:
             # A recorded layer whose blob no longer hashes to its digest
-            # is not a cache hit: the step is re-run instead, which is
-            # what an evicted blob would have caused anyway.
+            # is not a cache hit: the step is re-run instead, which
+            # publishes its layer and records the step again.
             try:
                 cached_fd = open_verified_layer(hit["layer_digest"])
             except RuntimeError:

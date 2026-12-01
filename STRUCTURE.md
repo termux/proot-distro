@@ -383,7 +383,9 @@ rewrite anything under `RUNTIME_DIR` and `BASE_CACHE_DIR`.
   skips device nodes. Guest files are read through `guestfile`.
 - **A name is not evidence.** Blobs are re-hashed before use, pinned
   references are verified top to bottom, and registry JSON is size-capped and
-  shape-checked (`decode_json_object`).
+  shape-checked (`decode_json_object`). A blob that fails is refused, never
+  deleted: the copy obtained again is renamed over it, and only the exclusive
+  cache lock's holder unlinks blobs (`operations/layer_gc.py`).
 - **Credentials go where they were addressed.** `same_auth_origin` guards
   redirects and upload locations. TLS is the default and plaintext needs
   `--allow-insecure`. Redirects never leave HTTPS or change scheme.

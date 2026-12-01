@@ -149,11 +149,24 @@ def _clear_child_subreaper():
         pass
 
 
+def _forget_rejected_blobs():
+    """Drop the record of blobs found not to match their digest.
+
+    It is keyed by inode and timestamps, so a later test's file is
+    practically never taken for an earlier one's; cleared all the same,
+    as every other piece of process state a test leaves is.
+    """
+    from proot_distro.helpers.docker import cache
+
+    cache._rejected.clear()
+
+
 @pytest.fixture(autouse=True)
 def _clean_runtime():
     """Reset process globals and wipe the runtime/cache trees around each test."""
     message.set_quiet(False)
     locking._held_exclusive.clear()
+    _forget_rejected_blobs()
     _clear_child_subreaper()
     for d in (constants.RUNTIME_DIR, constants.BASE_CACHE_DIR):
         left = _remove_tree(d)

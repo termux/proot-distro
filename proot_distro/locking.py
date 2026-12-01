@@ -43,7 +43,9 @@
 #     `remove --image` -- holds it shared, so any number of them run side
 #     by side. A layer blob is deleted only by a holder of the exclusive
 #     lock: `clear-cache` in every mode, and the collection of a removed
-#     image's layers (operations/layer_gc.py). A build or an install
+#     image's layers (operations/layer_gc.py). Not even a blob that fails
+#     its digest check is deleted under the shared lock: the copy fetched
+#     again replaces it by rename (helpers/docker/cache.py). A build or an install
 #     from an OCI archive has blobs on disk that nothing references
 #     *yet*, and a build names its base image's layers only in the image
 #     it stores last of all, so "no cached image lists this blob" proves

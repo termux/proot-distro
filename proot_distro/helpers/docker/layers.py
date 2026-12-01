@@ -63,7 +63,8 @@ def download_blob(
     A blob already in the cache is re-hashed rather than taken at its
     name (open_verified_layer): the file may have been written by
     something other than this function, so its name is not evidence of
-    its content. One that fails is dropped and downloaded again.
+    its content. One that fails is downloaded again, and the download
+    replaces it when it is renamed into place.
     """
     dest = layer_cache_path(digest)
     cached = open_verified_layer(digest)

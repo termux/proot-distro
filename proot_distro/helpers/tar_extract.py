@@ -199,7 +199,7 @@ def extract_tar_fd_to_rootfs(
     with *expected_sha256* the bytes are hashed **as they are consumed**
     and the extraction raises if the total does not match. That is the
     check that actually covers the read, the pre-hash upstream being what
-    decides whether to use the cache entry at all (evict and refetch, or
+    decides whether to use the cache entry at all (refetch, or
     refuse). The hex is passed in rather than a digest string so this
     module stays clear of helpers.docker, which imports it.
 

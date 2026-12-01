@@ -29,15 +29,20 @@
 #       into every non-isolated container, and `install <archive>`
 #       deposits blobs a remote party chose the digests for. Every
 #       consumer therefore re-hashes a blob before using it, via
-#       open_verified_layer() (re-obtainable: evict and refetch) or
-#       open_required_layer() (locally built: refuse, keep the file).
-#       Both hand back an open **descriptor**, not a path: hashing a
-#       name and then reading that name again are two acts on two
-#       possibly-different files, and a guest sharing the directory can
-#       swap the blob in between. The *directory* is a name too, and
-#       O_NOFOLLOW on a composed LAYER_CACHE_DIR/<blob> covers only the
-#       last component of it, so every blob is opened -- and an evicted
-#       one unlinked -- as (dir_fd, name) off open_layer_cache_dir().
+#       open_verified_layer() (re-obtainable: ignore it, and the fresh
+#       copy replaces it) or open_required_layer() (locally built:
+#       refuse). Neither deletes a blob that fails: every writer
+#       publishes by rename(2), which replaces whatever is under the
+#       name, and an unlink by name after a long hash took whatever was
+#       there *by then* -- a good copy a concurrent download had just
+#       renamed in, which a build might already be naming in the image
+#       it stores last. Both hand back an open **descriptor**, not a
+#       path: hashing a name and then reading that name again are two
+#       acts on two possibly-different files, and a guest sharing the
+#       directory can swap the blob in between. The *directory* is a
+#       name too, and O_NOFOLLOW on a composed LAYER_CACHE_DIR/<blob>
+#       covers only the last component of it, so every blob is opened
+#       as (dir_fd, name) off open_layer_cache_dir().
 #
 #   oci_manifests/<sha256-prefix>.json
 #       { "image_ref": ..., "arch": ...,
@@ -468,23 +473,21 @@ def fd_matches_digest(fd: int, digest: str) -> bool:
 
 
 def _open_blob(digest: str):
-    """Open the cache file for *digest* read-only. (dir_fd, fd), or None.
+    """Open the cache file for *digest* read-only. Descriptor, or None.
 
-    Both descriptors, because the blob's *directory* is as much a name
-    as the blob is. O_NOFOLLOW on a composed LAYER_CACHE_DIR/<name>
-    covers the last component and nothing above it, so a guest that
-    left `oci_layers -> <host dir>` behind had the entry read out of
-    that directory -- and, when the digest did not match, unlinked from
-    it. The walk statedir performs one component at a time from the
-    trust root is what settles which directory this is; the entry is
-    then named as (dir_fd, name) off the descriptor it validated.
+    The blob's *directory* is as much a name as the blob is. O_NOFOLLOW
+    on a composed LAYER_CACHE_DIR/<name> covers the last component and
+    nothing above it, so a guest that left `oci_layers -> <host dir>`
+    behind had the entry read out of that directory. The walk statedir
+    performs one component at a time from the trust root is what settles
+    which directory this is; the entry is then named as (dir_fd, name)
+    off the descriptor it validated.
 
     open_regular_at() is the rest of it: this directory is not only
     ours to write (see the module header), so the entry standing at a
     blob's name may be a symlink or a pipe someone else put there.
 
-    The caller closes both descriptors -- the directory one last, since
-    an eviction names the blob through it.
+    The caller closes the descriptor.
     """
     name = layer_cache_name(digest)
     try:
@@ -494,9 +497,10 @@ def _open_blob(digest: str):
     try:
         fd, _st = dirfd.open_regular_at(dir_fd, name, os.O_RDONLY)
     except OSError:
-        os.close(dir_fd)
         return None
-    return dir_fd, fd
+    finally:
+        os.close(dir_fd)
+    return fd
 
 
 def blob_present(digest: str) -> bool:
@@ -508,24 +512,42 @@ def blob_present(digest: str) -> bool:
     nothing about the content -- open_required_layer() is what checks
     that.
     """
-    opened = _open_blob(digest)
-    if opened is None:
+    fd = _open_blob(digest)
+    if fd is None:
         return False
-    dir_fd, fd = opened
     os.close(fd)
-    os.close(dir_fd)
     return True
 
 
-def open_verified_layer(digest: str, *, evict: bool = True):
+# Files this process has already found not to hash to their digest, by
+# (digest, device, inode, size, mtime, ctime). A pull rejects a blob and
+# then asks download_blob() for it, which looks in the cache once more
+# in case another process has put a good copy there meanwhile: the same
+# rejected file must not be hashed, and reported, a second time. A copy
+# published under the name since is another inode and is looked at
+# afresh, and so is the same inode once anything has written to it.
+_rejected: set = set()
+
+
+def _identity(digest: str, st) -> tuple:
+    return (digest, st.st_dev, st.st_ino, st.st_size,
+            st.st_mtime_ns, st.st_ctime_ns)
+
+
+def open_verified_layer(digest: str):
     """Open the cached blob for *digest* if it matches. Descriptor, or None.
 
     None means "do not use the cache for this layer": either no usable
     blob is there, or the one that is does not hash to its own name. In
-    the second case the file is removed (unless *evict* is False) so the
-    next attempt refetches it, and the user is told — a blob whose
-    content stopped matching its digest was replaced by something, and
-    silently repairing that would hide it.
+    the second case the user is told -- a blob whose content stopped
+    matching its digest was replaced by something, and silently
+    repairing that would hide it -- and the file is left where it is.
+    The caller obtains the blob again, and whatever writes it (a
+    download, an archive's copy, a re-run build step) renames it onto
+    the name, which replaces this one. Unlinking it here instead, by
+    name, after a hash that takes as long as the blob is big, removed
+    whatever stood under the name by then: a good copy a concurrent
+    download had just put there.
 
     A **descriptor** rather than a path, because hashing a name and then
     reading that name again are two acts on two possibly-different
@@ -538,29 +560,27 @@ def open_verified_layer(digest: str, *, evict: bool = True):
     build-cache hit, an archive still open); use open_required_layer()
     where it cannot.
     """
-    opened = _open_blob(digest)
-    if opened is None:
+    fd = _open_blob(digest)
+    if fd is None:
         return None
-    dir_fd, fd = opened
     try:
-        if fd_matches_digest(fd, digest):
+        try:
+            identity = _identity(digest, os.fstat(fd))
+        except OSError:
+            identity = None         # cannot be told apart: not usable
+        if (identity is not None and identity not in _rejected
+                and fd_matches_digest(fd, digest)):
             return fd
+    except BaseException:
         os.close(fd)
+        raise
+    os.close(fd)
+    if identity is not None and identity not in _rejected:
+        _rejected.add(identity)
         short = digest.split(":")[-1][:12]
-        if evict:
-            warn(f"Cached layer {short} does not match its digest; "
-                 f"discarding it so it can be fetched again.")
-            # Named through the descriptor the walk validated. os.unlink()
-            # on the composed path resolved `oci_layers` again, so a guest
-            # that left it behind as a symlink had the host file standing
-            # at the blob's name deleted instead.
-            dirfd.unlink_quietly(dir_fd, layer_cache_name(digest))
-        else:
-            warn(f"Cached layer {short} does not match its digest; "
-                 f"ignoring it.")
-        return None
-    finally:
-        os.close(dir_fd)
+        warn(f"Cached layer {short} does not match its digest; ignoring "
+             f"it. The copy obtained again replaces it.")
+    return None
 
 
 def open_required_layer(digest: str, *, what: str = "Layer blob") -> int:
@@ -568,25 +588,26 @@ def open_required_layer(digest: str, *, what: str = "Layer blob") -> int:
 
     The no-refetch counterpart of open_verified_layer(): a locally built
     layer exists nowhere else, so a mismatch is reported and the file is
-    left alone for the user to inspect rather than deleted out from
-    under them. The caller closes the descriptor.
+    left alone for the user to inspect. The caller closes the
+    descriptor.
     """
-    opened = _open_blob(digest)
-    if opened is None:
+    fd = _open_blob(digest)
+    if fd is None:
         raise NotFoundFailure(
             f"{what} {digest} is missing from the layer cache."
         )
-    dir_fd, fd = opened
     try:
-        if not fd_matches_digest(fd, digest):
-            os.close(fd)
-            raise IntegrityFailure(
-                f"{what} {digest} does not match its digest; the layer "
-                f"cache holds content that was not produced by this "
-                f"build. Rebuild the image to repopulate the cache."
-            )
-    finally:
-        os.close(dir_fd)
+        matches = fd_matches_digest(fd, digest)
+    except BaseException:
+        os.close(fd)
+        raise
+    if not matches:
+        os.close(fd)
+        raise IntegrityFailure(
+            f"{what} {digest} does not match its digest; the layer "
+            f"cache holds content that was not produced by this "
+            f"build. Rebuild the image to repopulate the cache."
+        )
     return fd
 
 
