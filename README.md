@@ -1267,6 +1267,13 @@ silently skipped. Symlinks to directories are stored as single entries.
 Before archiving, the rootfs permissions are fixed up so chmod-000'd
 subtrees become at least readable by the owner.
 
+You can back up a container while it is in use. Files that change during
+the backup are saved as they were when read. If a file gets shorter
+while it is read, or cannot be read to the end, `backup` prints a
+warning naming it. Its copy in the archive is completed with zeros, and
+the rest of the archive is not affected. For an exact copy, close the
+container's sessions first (`proot-distro kill CONTAINER`).
+
 `backup` is **TTY-safe** when piping into an interactive consumer
 (e.g. `gpg -c` with a pinentry prompt): all progress output is
 suppressed while the downstream process holds the TTY in

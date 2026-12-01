@@ -1,6 +1,8 @@
 # Tests for proot_distro.helpers.layer_diff — rootfs snapshot/diff and the
 # streaming OCI layer writers (round-tripped through apply_layer).
 
+import builtins
+import errno
 import io
 import os
 import tarfile
@@ -145,6 +147,105 @@ def test_l2s_symlink_inlined_as_regular_file(tmp_path):
         member = tf.getmember("app/link")
         assert member.isreg()
         assert tf.extractfile(member).read() == b"L2SDATA"
+
+
+# --- a file that comes up short while it is packed -------------------------
+#
+# The size goes into the member's header before the content is read.
+# tarfile raised "unexpected end of data" after writing that header and
+# part of the data, and _add_entry() swallowed it, so every member after
+# it was misread and the layer was cached and pushable anyway. A layer
+# is refused instead: the build fails naming the file, and nothing is
+# published.
+
+def _shrinking_tree(tmp_path):
+    root = str(tmp_path / "src")
+    _write(os.path.join(root, "a", "shrinks"), b"S" * 8192)
+    _write(os.path.join(root, "a", "zlast"), b"last")
+    return root, str(tmp_path / "out" / "layer.tar.gz")
+
+
+def _assert_nothing_published(out):
+    assert os.listdir(os.path.dirname(out)) == []
+
+
+def test_write_layer_tar_refuses_a_file_that_shrinks(tmp_path, monkeypatch):
+    root, out = _shrinking_tree(tmp_path)
+    os.makedirs(os.path.dirname(out))
+    real = layer_diff.dirfd.open_regular_at
+
+    def open_regular_at(dir_fd, name, flags, *args, **kwargs):
+        opened = real(dir_fd, name, flags, *args, **kwargs)
+        if name == "shrinks":
+            os.truncate(os.path.join(root, "a", "shrinks"), 0)
+        return opened
+
+    monkeypatch.setattr(layer_diff.dirfd, "open_regular_at",
+                        open_regular_at)
+
+    with pytest.raises(OSError, match=r"^'a/shrinks' shrank by 8192 byte"):
+        layer_diff.write_layer_tar(
+            root, ["a", "a/shrinks", "a/zlast"], [], out)
+    _assert_nothing_published(out)
+
+
+def test_write_layer_tar_refuses_a_shrinking_l2s_backing_file(
+        tmp_path, monkeypatch):
+    root, out = _shrinking_tree(tmp_path)
+    os.makedirs(os.path.dirname(out))
+    backing = os.path.join(root, ".l2s", ".proot.l2s.thing0001")
+    _write(backing, b"L" * 4096)
+    os.symlink("../.l2s/.proot.l2s.thing0001",
+               os.path.join(root, "a", "link"))
+    real = layer_diff.open_l2s_backing
+
+    def open_backing(*args, **kwargs):
+        opened = real(*args, **kwargs)
+        os.truncate(backing, 0)
+        return opened
+
+    monkeypatch.setattr(layer_diff, "open_l2s_backing", open_backing)
+
+    with pytest.raises(OSError, match=r"^'a/link' shrank by 4096 byte"):
+        layer_diff.write_layer_tar(
+            root, ["a", "a/link", "a/zlast"], [], out)
+    _assert_nothing_published(out)
+
+
+def test_write_layer_tar_refuses_a_file_it_cannot_read(
+        tmp_path, monkeypatch):
+    root, out = _shrinking_tree(tmp_path)
+    os.makedirs(os.path.dirname(out))
+    target = os.stat(os.path.join(root, "a", "shrinks")).st_ino
+
+    class _Unreadable:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def read(self, n=-1):
+            raise OSError(errno.EIO, "Input/output error")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+
+    def failing_open(file, mode="r", *args, **kwargs):
+        fh = builtins.open(file, mode, *args, **kwargs)
+        if (mode == "rb" and isinstance(file, int)
+                and os.fstat(file).st_ino == target):
+            return _Unreadable(fh)
+        return fh
+
+    monkeypatch.setattr(layer_diff, "open", failing_open, raising=False)
+
+    with pytest.raises(
+            OSError,
+            match=r"^'a/shrinks' could not be read: Input/output error$"):
+        layer_diff.write_layer_tar(
+            root, ["a", "a/shrinks", "a/zlast"], [], out)
+    _assert_nothing_published(out)
 
 
 def test_an_interrupted_pack_raises_the_interrupt(tmp_path):

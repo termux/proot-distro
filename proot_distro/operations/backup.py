@@ -47,6 +47,13 @@
 # That ordering is what lets the first pass chmod a directory it is about
 # to enter, so a chmod-000 subtree is now reachable at all: os.walk() gave
 # up on one silently and left its contents out of the backup.
+#
+# The shared lock also means a file can shrink between the fstat that sizes
+# its member and the read that fills it. File content goes in through
+# helpers/tar_pack.add_file_member(), which always writes the size the
+# header states and pads a short file with zeros. The archive stays aligned,
+# and the file is named in a warning. Catching tarfile's own "unexpected end
+# of data" after the header was out lost every later member with no error.
 
 import contextlib
 import os
@@ -58,6 +65,7 @@ from proot_distro.atomic import atomic_replace
 from proot_distro.compress import (
     ZSTD_AVAILABLE, open_tar_writer, unavailable_msg, unsupported_msg,
 )
+from proot_distro.helpers.tar_pack import add_file_member
 from proot_distro.l2s import open_l2s_backing, resolve_l2s_target
 from proot_distro.message import quote_error, quote_path
 from proot_distro.operation_errors import (
@@ -240,25 +248,32 @@ def _each_entry(container_fd, container_name, rootfs_dir, manifest_path,
                visit, skip=(".l2s",))
 
 
-class _ReadCounter:
-    """File wrapper that calls on_read(n) with the byte count after each read.
+def _warn_short(context, arcname: str, short) -> None:
+    """Say that *arcname*'s copy in the archive ends in zeros.
 
-    Used to stream progress updates through tarfile's internal copy loop so
-    the bar advances during compression rather than only between files.
+    *short* is what add_file_member() returned for it. The member stays
+    in the archive at its stated size, so everything after it is intact.
+    Only this one file is damaged, and the user hears which one it is.
     """
-
-    def __init__(self, fh, on_read):
-        self._fh = fh
-        self._on_read = on_read
-
-    def read(self, n=-1):
-        data = self._fh.read(n)
-        if data:
-            self._on_read(len(data))
-        return data
-
-    def __getattr__(self, name):
-        return getattr(self._fh, name)
+    if short is None:
+        return
+    # The arcname carries names the guest chose; an ESC in one repaints
+    # the terminal.
+    where = quote_path(arcname)
+    if short.error is not None:
+        reason = (
+            f"could not be read to the end ({quote_error(short.error)})"
+        )
+    else:
+        reason = "shrank while it was being archived"
+    # Mid-archive, so the bar is likely on screen. The next entry draws it
+    # again.
+    clear_bar()
+    context.warning(
+        f"'{where}' {reason}; its last {short.missing} byte(s) in the "
+        f"archive are zeros.",
+        phase="archive", resource=arcname,
+    )
 
 
 def _strip_owner(info: tarfile.TarInfo) -> None:
@@ -272,6 +287,7 @@ def _strip_owner(info: tarfile.TarInfo) -> None:
 def _add_path(
     tf: tarfile.TarFile, dir_fd: int, name: str, arcname: str,
     path: str, st, rootfs: str, rootfs_fd: int, on_read=None,
+    context=None,
 ) -> None:
     """Add *name* under dir_fd to *tf* as *arcname*, stripping ownership.
 
@@ -298,7 +314,21 @@ def _add_path(
 
     *on_read*, when provided, is called with the byte count of each chunk
     read from a regular file so callers can track progress during compression.
+
+    A file's content goes in through tar_pack.add_file_member(), which
+    writes exactly the size the header states. A file that shrinks after
+    its size is taken (a live session may truncate it, since only a shared
+    lock is held), or whose read fails partway, is padded with zeros and
+    named in a warning through *context*. A file that cannot be opened
+    in the first place is left out before anything of it is written.
+    An error writing to *tf* is not caught: it is the archive failing.
+    Swallowing it, like swallowing tarfile's own "unexpected end of data"
+    for a short file, left a header with only part of its data behind.
+    Every member after it was then read as part of that data: lost
+    without an error, or parsed out of a later file's guest-written
+    bytes.
     """
+    context = context if context is not None else OperationContext()
     m = st.st_mode
     if (stat.S_ISBLK(m) or stat.S_ISCHR(m)
             or stat.S_ISFIFO(m) or stat.S_ISSOCK(m)):
@@ -334,16 +364,11 @@ def _add_path(
                     info.mode = stat.S_IMODE(cst.st_mode)
                     info.mtime = int(cst.st_mtime)
                     _strip_owner(info)
-                    try:
-                        fh = open(cfd, 'rb', closefd=False)
-                        tf.addfile(
-                            info,
-                            _ReadCounter(fh, on_read) if on_read else fh,
-                        )
-                    except OSError:
-                        pass
+                    with open(cfd, 'rb', closefd=False) as fh:
+                        short = add_file_member(tf, info, fh, on_read)
                 finally:
                     os.close(cfd)
+                _warn_short(context, arcname, short)
                 return
             # Backing file missing, unreadable or non-regular: fall
             # through and store the symlink as-is.
@@ -375,20 +400,24 @@ def _add_path(
     except OSError:
         return
     try:
-        fh = open(fd, 'rb', closefd=False)
-        # gettarinfo off the open descriptor rather than the name. It is
-        # what keeps tarfile's (dev, ino) table, so a second name for a
-        # file already in the archive becomes a hard-link member instead
-        # of a second copy of the content; and taking the size from the
-        # fd we are about to read means the header describes the very
-        # inode whose bytes follow it.
-        info = tf.gettarinfo(arcname=arcname, fileobj=fh)
-        _strip_owner(info)
-        tf.addfile(info, _ReadCounter(fh, on_read) if on_read else fh)
-    except OSError:
-        pass
+        with open(fd, 'rb', closefd=False) as fh:
+            # gettarinfo off the open descriptor rather than the name. It
+            # is what keeps tarfile's (dev, ino) table, so a second name
+            # for a file already in the archive becomes a hard-link member
+            # instead of a second copy of the content; and taking the size
+            # from the fd we are about to read means the header describes
+            # the very inode whose bytes follow it. Its failure (an fstat)
+            # is the one left out here: nothing of the member is written
+            # yet.
+            try:
+                info = tf.gettarinfo(arcname=arcname, fileobj=fh)
+            except OSError:
+                return
+            _strip_owner(info)
+            short = add_file_member(tf, info, fh, on_read)
     finally:
         os.close(fd)
+    _warn_short(context, arcname, short)
 
 
 def _relax_permissions(
@@ -703,7 +732,7 @@ def _run_backup(
     )
 
     # Redraw threshold: update the bar at most once per 256 KiB read so
-    # the _ReadCounter callback doesn't cause excessive stderr writes.
+    # the on_read callback doesn't cause excessive stderr writes.
     _last_shown = 0
 
     def _draw_bar() -> None:
@@ -752,7 +781,7 @@ def _run_backup(
                 _open_archive(sink) as tf:
             def _archive(dir_fd, name, arc, path, st) -> None:
                 _add_path(tf, dir_fd, name, arc, path, st, rootfs_dir,
-                          rootfs_fd, on_read=_on_read)
+                          rootfs_fd, on_read=_on_read, context=context)
                 _on_entry(arc)
 
             _each_entry(container_fd, container_name, rootfs_dir,

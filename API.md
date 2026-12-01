@@ -177,6 +177,12 @@ For a path, compression is chosen from the file name. For a stream, the
 default is no compression. Pass `"gzip"`, `"bzip2"`, `"xz"` or `"zstd"`
 explicitly when you want it.
 
+A container can be backed up while its sessions run. A file that gets
+shorter while it is read, or cannot be read to the end, produces a warning
+event naming it (`phase="archive"`, `resource` is its archive path). Its
+copy ends in zeros, and the rest of the archive is complete. The backup
+still succeeds.
+
 A restore, like an install, builds the container aside and creates it only
 once it is complete, so a restore or an install that fails, is cancelled or is
 killed leaves no half-made container behind (see

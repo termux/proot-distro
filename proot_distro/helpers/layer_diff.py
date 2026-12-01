@@ -35,6 +35,11 @@
 # Both hashes plus the gzipped byte count fall out of the same pass,
 # which avoids the previous three-pass (write tmp -> hash uncompressed
 # -> gzip-stream -> hash compressed) dance and halves disk traffic.
+#
+# File content goes in through helpers/tar_pack.add_file_member(), so a
+# file that comes up short cannot misalign the stream. Here a short file
+# fails the layer (_require_whole) instead of being packed with zeros,
+# because the layer is cached and may be pushed.
 
 import errno
 import gzip
@@ -46,6 +51,7 @@ import zlib
 
 from proot_distro import dirfd
 from proot_distro.atomic import atomic_write
+from proot_distro.helpers.tar_pack import add_file_member
 from proot_distro.l2s import open_l2s_backing, resolve_l2s_target
 from proot_distro.progress import (
     clear_bar, draw_bytes_bar, progress_active,
@@ -674,21 +680,16 @@ def _add_entry(tf, parents, rootfs, rel, *, rootfs_fd=None):
                     tinfo.size = cst.st_size
                     tinfo.mode = stat.S_IMODE(cst.st_mode)
                     tinfo.mtime = int(cst.st_mtime)
-                    try:
-                        tf.addfile(tinfo, open(cfd, "rb", closefd=False))
-                    except OSError:
-                        pass
+                    with open(cfd, "rb", closefd=False) as fh:
+                        _require_whole(rel, add_file_member(tf, tinfo, fh))
                 finally:
                     os.close(cfd)
                 return
 
-        try:
-            tinfo.type = tarfile.SYMTYPE
-            tinfo.linkname = target
-            tinfo.size = 0
-            tf.addfile(tinfo)
-        except OSError:
-            pass
+        tinfo.type = tarfile.SYMTYPE
+        tinfo.linkname = target
+        tinfo.size = 0
+        tf.addfile(tinfo)
     elif stat.S_ISDIR(st.st_mode):
         tinfo.type = tarfile.DIRTYPE
         tinfo.size = 0
@@ -705,13 +706,33 @@ def _add_entry(tf, parents, rootfs, rel, *, rootfs_fd=None):
         try:
             tinfo.type = tarfile.REGTYPE
             tinfo.size = fst.st_size
-            try:
-                tf.addfile(tinfo, open(fd, "rb", closefd=False))
-            except OSError:
-                pass
+            with open(fd, "rb", closefd=False) as fh:
+                _require_whole(rel, add_file_member(tf, tinfo, fh))
         finally:
             os.close(fd)
     # Other types intentionally skipped (devices, FIFOs).
+
+
+def _require_whole(rel, short):
+    """Fail the layer when *rel*'s content came up short.
+
+    *short* is what tar_pack.add_file_member() returned. The member is
+    already in the tar at its stated size, padded with zeros, so the
+    stream is well formed, but the layer would not hold the file the
+    step left behind. A layer is cached under its recipe and can be
+    pushed, so it is refused rather than kept with a warning, the way
+    `backup` keeps a live container's archive. Nothing of the step
+    should be running by now (leftovers are stopped before the pack), so
+    this is a read error or something outside the build rewriting the
+    stage. The OSError ends the build as "Build failed: ...".
+    """
+    if short is None:
+        return
+    if short.error is not None:
+        why = f"could not be read: {short.error.strerror or short.error}"
+    else:
+        why = f"shrank by {short.missing} byte(s) while it was being packed"
+    raise OSError(f"'{rel}' {why}")
 
 
 def _add_whiteout(tf, arcname):

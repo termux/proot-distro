@@ -32,6 +32,8 @@
 #   rootfs.py        — post-extraction rootfs fixups (DNS, hosts, UIDs).
 #   tar_extract.py   — streaming tar -> rootfs extractor with OCI
 #                      whiteout support and strip-count parameter.
+#   tar_pack.py      — file -> archive member, always exactly the size
+#                      its header states (backup and layer writers).
 #
 # Keeping these in a sub-package avoids the alternative of coupling
 # command modules to each other for shared low-level routines.
