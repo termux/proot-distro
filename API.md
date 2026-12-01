@@ -32,10 +32,11 @@ Ready-to-run scripts are in [`samples/`](samples/README.md).
 8. [Inspecting a session command](#inspecting-a-session-command)
 9. [Events](#events)
 10. [Cancelling operations](#cancelling-operations)
-11. [Registry credentials](#registry-credentials)
-12. [Separate storage](#separate-storage)
-13. [Errors](#errors)
-14. [Result types](#result-types)
+11. [Threads](#threads)
+12. [Registry credentials](#registry-credentials)
+13. [Separate storage](#separate-storage)
+14. [Errors](#errors)
+15. [Result types](#result-types)
 
 ## Quick start
 
@@ -444,6 +445,38 @@ except OperationCancelledError:
 Cancelling is not a rollback. Files may be copied, uploads sent or a detached
 session started. Output streams may hold partial data. Check the state
 before retrying a destructive operation.
+
+## Threads
+
+You can call the API from any thread, for example to keep a user interface
+responsive while an install runs.
+
+* The event handler and the credential provider run in the thread that
+  made the call.
+* One `ProotDistro` object can serve several threads at once. Its event
+  handler and credential provider are then called from all of them, so they
+  must be thread-safe.
+* Ctrl-C raises `KeyboardInterrupt` in the main thread only. A call running
+  in another thread does not notice it. Stop that call with its
+  `cancel_event`.
+
+```python
+import threading
+
+cancel = threading.Event()
+
+def install():
+    pd.install("alpine:3.21", name="background", cancel_event=cancel)
+
+worker = threading.Thread(target=install)
+worker.start()
+try:
+    while worker.is_alive():
+        worker.join(0.1)
+except KeyboardInterrupt:
+    cancel.set()   # the install stops and cleans up
+    worker.join()
+```
 
 ## Registry credentials
 

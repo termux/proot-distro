@@ -1649,6 +1649,14 @@ class ProotDistro:
     ``is_set()`` method) except ``search``. All failures are subclasses of
     ``ProotDistroError``; see ``proot_distro.api.errors``. User documentation
     is in ``API.md``.
+
+    Methods may be called from any thread, and from several at once: an
+    instance holds no state that changes, and each call runs its own
+    worker, whose session of its own keeps a terminal's Ctrl-C away from
+    it. Callbacks run in the calling thread, so with several threads they
+    must be thread-safe. KeyboardInterrupt reaches the main thread only,
+    which leaves cancel_event to stop a call in any other
+    (tests/integration/test_api_threads.py).
     """
 
     def __init__(
