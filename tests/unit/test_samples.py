@@ -1735,3 +1735,154 @@ def test_build_image_refuses_unusable_logins(
 
     assert module.main([str(tmp_path), "--tag", "app:1", *argv]) == 2
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["start", "box"], "Give the service's command after --"),
+    (["status", "--", "x"], "Only start takes a command"),
+])
+def test_background_service_refuses_incomplete_commands(
+    monkeypatch, capsys, argv, message,
+):
+    module = _load("background_service")
+    monkeypatch.setattr(module, "ProotDistro", _facade(_FailingApi))
+
+    assert module.main(argv) == 2
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [
+    ["start", "box", "--port", "0", "--", "x"],
+    ["start", "box", "--port", "65536", "--", "x"],
+    ["start", "box", "--wait", "nan", "--", "x"],
+    ["start", "box", "--wait", "-1", "--", "x"],
+    ["stop"],
+    ["stop", "0"],
+    ["stop", "12", "--container", "box"],
+])
+def test_background_service_refuses_malformed_arguments(argv):
+    module = _load("background_service")
+
+    with pytest.raises(SystemExit) as exc:
+        module.main(argv)
+
+    assert exc.value.code == 2
+
+
+def _sessions_api(sessions, signalled=None, pids=(7,)):
+    class Api:
+        def __init__(self, **_options):
+            pass
+
+        def list_sessions(self):
+            return tuple(sessions)
+
+        def kill_session(self, target, *, signal_name):
+            signalled.append((target, signal_name))
+            return SimpleNamespace(
+                target=str(target), signal=f"SIG{signal_name}", pids=pids,
+            )
+    return Api
+
+
+def test_background_service_status_lists_detached_sessions_cleanly(
+    monkeypatch, capsys,
+):
+    module = _load("background_service")
+    now = 1_000_000.0
+    monkeypatch.setattr(module.time, "time", lambda: now)
+    sessions = [
+        SessionInfo(11, "web", "login", ("sh", "-c", HOSTILE), "root",
+                    now - 3725, False, False, True),
+        SessionInfo(12, "web", "login", (), "root", now, False, False, False),
+        # A start time ahead of the clock shows as no uptime.
+        SessionInfo(13, "db", "run", (), "root", now + 60, False, False,
+                    True),
+    ]
+    monkeypatch.setattr(module, "ProotDistro",
+                        _facade(_sessions_api(sessions)))
+
+    assert module.main(["status"]) == 0
+    out = capsys.readouterr().out
+    _assert_cleaned(out)
+    assert "      11    1:02:05  web" in out
+    assert "      13    0:00:00  db                   (run)" in out
+    # Foreground sessions are not services.
+    assert "      12 " not in out
+
+    assert module.main(["status", "db"]) == 0
+    out = capsys.readouterr().out
+    assert "      13 " in out and "      11 " not in out
+
+
+def test_background_service_stops_a_pid_or_a_container(monkeypatch, capsys):
+    module = _load("background_service")
+    signalled = []
+    monkeypatch.setattr(module, "ProotDistro",
+                        _facade(_sessions_api([], signalled)))
+
+    assert module.main(["stop", "42"]) == 0
+    assert module.main(["stop", "--container", "web", "--signal", "INT"]) == 0
+
+    assert signalled == [(42, "TERM"), ("web", "INT")]
+    assert "Stopped with SIGTERM: 7." in capsys.readouterr().out
+
+
+def test_background_service_says_when_nothing_matched(monkeypatch, capsys):
+    module = _load("background_service")
+    monkeypatch.setattr(module, "ProotDistro",
+                        _facade(_sessions_api([], [], pids=())))
+
+    assert module.main(["stop", "42"]) == 1
+    assert "No running session matches 42." in capsys.readouterr().err
+
+
+def test_background_service_stops_waiting_on_ctrl_c(monkeypatch, capsys):
+    module = _load("background_service")
+
+    class Api:
+        def __init__(self, **_options):
+            pass
+
+        def start_detached(self, container, arguments, **options):
+            assert options == {
+                "stdout": None, "stderr": None, "redirect_ports": True,
+            }
+            return SimpleNamespace(pid=99, container=container, kind="login")
+
+    def interrupted(*_args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
+    monkeypatch.setattr(module, "_answers", lambda port: False)
+    monkeypatch.setattr(module, "_wait_for_port", interrupted)
+
+    assert module.main(["start", "box", "--port", "80", "--redirect-ports",
+                        "--", "httpd"]) == 130
+    err = capsys.readouterr().err
+    assert "still running as PID 99" in err
+    assert "Traceback" not in err
+
+
+def test_background_service_waits_on_the_redirected_port(monkeypatch):
+    module = _load("background_service")
+    waited = []
+
+    class Api:
+        def __init__(self, **_options):
+            pass
+
+        def start_detached(self, container, arguments, **options):
+            return SimpleNamespace(pid=5, container=container, kind="login")
+
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
+    monkeypatch.setattr(module, "_answers", lambda port: False)
+    monkeypatch.setattr(module, "_wait_for_port",
+                        lambda pd, pid, port, seconds, log:
+                        waited.append(port) or 0)
+
+    assert module.main(["start", "box", "--port", "80", "--redirect-ports",
+                        "--", "httpd"]) == 0
+    assert module.main(["start", "box", "--port", "8080", "--redirect-ports",
+                        "--", "httpd"]) == 0
+    assert waited == [2080, 8080]

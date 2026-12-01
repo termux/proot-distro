@@ -58,6 +58,7 @@ inline comments before adapting them for an application.
 | `install_and_run.py` | Image installation, command inspection, foreground sessions, captured output, timeouts, and optional cleanup. |
 | `stream_archives.py` | Caller-owned binary streams, streamed backup and restore (also through pipes with `-`), checksums, and partial-output cleanup. |
 | `build_image.py` | Builds, structured events, cancellation, build arguments, isolated storage, two credential providers (one asks on demand), a Dockerfile from standard input and an archive to standard output, and optional pushes. |
+| `background_service.py` | Detached sessions: a server or daemon started with an append-only log, a wait until its port answers, a status list, and a stop that the API escalates by itself. |
 | `container_manager_tui.py` | A complete interactive terminal interface for listing, installing, removing, and opening shells in containers. |
 
 The TUI sample uses Python's standard-library `curses` module and has no extra

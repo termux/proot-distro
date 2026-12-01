@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import re
+import socket
 import subprocess
 import sys
 import tarfile
@@ -27,21 +28,42 @@ from proot_distro.paths import container_rootfs
 SAMPLES = Path(__file__).parents[2] / "samples"
 
 # Prints its arguments (the guest command among them) unless they hold a
-# marker: then it keeps running, like a service, or fails with status 7.
+# marker: then it keeps running like a service, listens on a TCP port like
+# a server, or fails with status 7 after saying so.
 FAKE_PROOT = """#!/bin/sh
 case "$*" in
     *pd-sample-sleep*) exec sleep 60 ;;
-    *pd-sample-exit-7*) exit 7 ;;
+    *pd-sample-exit-7*) echo 'service failed: boom'; exit 7 ;;
+    *pd-sample-listen-*)
+        port=$(printf '%s\\n' "$*" | sed -n 's/.*pd-sample-listen-\\([0-9]*\\).*/\\1/p')
+        exec "{python}" "{listen}" "$port" ;;
 esac
 printf 'FAKE-PROOT %s\\n' "$*"
 """
 
+# What the fake proot runs for pd-sample-listen-PORT: a server that waits.
+LISTEN = (
+    "import socket, sys, time\n"
+    "server = socket.socket()\n"
+    "server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+    "server.bind(('127.0.0.1', int(sys.argv[1])))\n"
+    "server.listen()\n"
+    "time.sleep(60)\n"
+)
+
 
 @pytest.fixture
 def fake_proot(tmp_path, monkeypatch):
-    """Make RuntimeConfig.default() -- the samples' storage -- use it."""
+    """Make RuntimeConfig.default() -- the samples' storage -- use it.
+
+    proot runs with the guest's environment, not this process's, so the
+    script names everything it runs by absolute path.
+    """
+    listen = tmp_path / "listen.py"
+    listen.write_text(LISTEN)
     path = tmp_path / "fake-proot"
-    path.write_text(FAKE_PROOT)
+    path.write_text(FAKE_PROOT.replace("{python}", sys.executable)
+                    .replace("{listen}", str(listen)))
     path.chmod(0o755)
     monkeypatch.setenv("PD_PROOT_BIN", str(path))
     return path
@@ -287,3 +309,132 @@ def test_build_image_into_separate_storage(tmp_path, capfd):
     # The default storage, shared with the CLI, saw nothing of it.
     assert ProotDistro().list_images() == ()
     assert cache.is_dir()
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@pytest.fixture
+def stop_sessions():
+    """Kill whatever sessions a test leaves in the sandbox's storage."""
+    yield
+    ProotDistro().kill_all_sessions(signal_name="KILL")
+
+
+def started_pid(out, container, kind="login"):
+    found = re.search(
+        rf"Started PID (\d+) in {container} \({kind} session\)", out,
+    )
+    assert found, out
+    return int(found.group(1))
+
+
+def test_background_service_lifecycle(
+        tmp_path, builders, fake_proot, stop_sessions, capfd):
+    builders.make_container("e2e-svc")
+    module = load("background_service")
+    log = tmp_path / "svc.log"
+    port = free_port()
+
+    assert module.main([
+        "start", "e2e-svc", "--log", str(log), "--port", str(port),
+        "--", f"pd-sample-listen-{port}",
+    ]) == 0
+    out = capfd.readouterr().out
+    pid = started_pid(out, "e2e-svc")
+    assert f"Log: {log}" in out
+    assert f"Port {port} answers." in out
+    assert f"background_service.py stop {pid}" in out
+
+    assert module.main(["status"]) == 0
+    status = capfd.readouterr().out
+    assert re.search(
+        rf"^\s*{pid}\s+\d+:\d\d:\d\d\s+e2e-svc\s+.*pd-sample-listen", status,
+        re.M,
+    ), status
+
+    assert module.main(["stop", str(pid)]) == 0
+    assert f"Stopped with SIGTERM: {pid}." in capfd.readouterr().out
+    assert ProotDistro().list_sessions() == ()
+    assert module.main(["status"]) == 0
+    assert "No detached sessions are running." in capfd.readouterr().out
+
+
+def test_background_service_reports_a_service_that_died(
+        tmp_path, builders, fake_proot, stop_sessions, capfd):
+    builders.make_container("e2e-dies")
+    log = tmp_path / "dies.log"
+    port = free_port()
+
+    status = load("background_service").main([
+        "start", "e2e-dies", "--log", str(log), "--port", str(port),
+        "--", "pd-sample-exit-7",
+    ])
+
+    assert status == 1
+    err = capfd.readouterr().err
+    assert f"exited before port {port} answered" in err
+    assert "| service failed: boom" in err
+
+
+def test_background_service_runs_the_image_entrypoint(
+        builders, fake_proot, stop_sessions, capfd):
+    builders.make_container("e2e-entry", manifest={
+        "image_config": {"config": {"Entrypoint": ["pd-sample-sleep"]}},
+    })
+    module = load("background_service")
+
+    assert module.main(["start", "e2e-entry", "--entrypoint"]) == 0
+    pid = started_pid(capfd.readouterr().out, "e2e-entry", "run")
+    assert [(session.pid, session.kind)
+            for session in ProotDistro().list_sessions()] == [(pid, "run")]
+
+    assert module.main(["stop", "--container", "e2e-entry"]) == 0
+    assert f": {pid}." in capfd.readouterr().out
+    assert ProotDistro().list_sessions() == ()
+
+
+def test_background_service_dry_run_starts_nothing(
+        builders, fake_proot, capfd):
+    builders.make_container("e2e-dry")
+
+    assert load("background_service").main([
+        "start", "e2e-dry", "--dry-run", "--", "pd-sample-sleep",
+    ]) == 0
+
+    out = capfd.readouterr().out
+    assert "--rootfs=" in out and "pd-sample-sleep" in out
+    assert ProotDistro().list_sessions() == ()
+
+
+def test_background_service_refuses_a_port_already_in_use(
+        builders, fake_proot, capfd):
+    builders.make_container("e2e-taken-port")
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        port = server.getsockname()[1]
+
+        status = load("background_service").main([
+            "start", "e2e-taken-port", "--port", str(port),
+            "--", "pd-sample-sleep",
+        ])
+
+    assert status == 1
+    assert f"Port {port} already answers" in capfd.readouterr().err
+    assert ProotDistro().list_sessions() == ()
+
+
+def test_background_service_reports_what_it_cannot_find(fake_proot, capfd):
+    module = load("background_service")
+
+    assert module.main(["stop", "999999"]) == 1
+    assert "No running session matches 999999." in capfd.readouterr().err
+
+    assert module.main(["start", "e2e-none", "--", "pd-sample-sleep"]) == 1
+    err = capfd.readouterr().err
+    assert "start_detached failed:" in err
+    assert "list_containers.py shows the installed containers" in err
