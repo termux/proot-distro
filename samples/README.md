@@ -44,8 +44,8 @@ proot-distro remove beginner-alpine
 | Script | Demonstrates |
 |---|---|
 | `list_containers.py` | Creating `ProotDistro`, reading `ContainerInfo` fields, empty results, and basic error handling. |
-| `install_container.py` | Installing one public OCI image and using the returned container metadata. |
-| `run_command.py` | Starting one foreground command, inheriting terminal streams, using `SessionProcess` as a context manager, and checking its exit status. |
+| `install_container.py` | Installing one public OCI image, showing progress events, using the returned container metadata, and catching specific error classes. |
+| `run_command.py` | Starting one foreground command, inheriting terminal streams, using `SessionProcess` as a context manager, checking its exit status, and advising on a missing or busy container. |
 
 ## More complete examples
 
@@ -93,10 +93,12 @@ All documented API failures inherit from `ProotDistroError`. The examples catch
 that base class at their application boundary, and handle Ctrl-C, so users
 receive a short message on standard error instead of a traceback. Exit
 statuses follow shell conventions: `130` after Ctrl-C, and `run_command.py`
-and `install_and_run.py` pass on the guest command's own status. Larger
-applications can catch specific subclasses such
-as `NotFoundError`, `AlreadyExistsError`, or `NetworkError` when recovery
-depends on the failure type.
+and `install_and_run.py` pass on the guest command's own status.
+
+Catch specific subclasses when what to do next depends on the failure.
+`install_container.py` and `run_command.py` show how: they catch
+`AlreadyExistsError`, `NotFoundError`, `NetworkError` and others one by one
+and print a hint. Choose handlers by class, never by message text.
 
 Registry secrets used by `build_image.py` are read from environment variables,
 not command-line arguments. This keeps them out of process listings and shell

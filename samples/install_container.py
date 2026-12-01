@@ -28,6 +28,13 @@ The first argument is an image reference. The second is the new local
 container name. The operation downloads data when it is not already cached.
 It refuses to replace an existing container.
 
+While it works, the API reports what it is doing as structured events. The
+sample shows them on standard error; on a terminal, download progress
+updates a single line.
+
+When installation fails, the class of the error says why. The sample
+catches the common classes one by one and suggests what to try next.
+
 The new container is stored in the same location used by the PRoot-Distro
 command-line utility. You can inspect it afterward with::
 
@@ -36,6 +43,7 @@ command-line utility. You can inspect it afterward with::
 
 import argparse
 import os
+import shutil
 import sys
 from typing import Optional, Sequence
 
@@ -68,20 +76,78 @@ if API_VERSION.split(".")[0] != "1":
     )
 # --- End of the sample preamble. ---
 
-from proot_distro.api import ProotDistro, ProotDistroError
+from proot_distro.api import (
+    AlreadyExistsError,
+    AuthenticationError,
+    BusyError,
+    EventKind,
+    NetworkError,
+    NotFoundError,
+    OperationEvent,
+    ProotDistro,
+    ProotDistroError,
+)
 
 
 def _clean(text: object) -> str:
     """Replace control characters in text that came from outside.
 
     The image reference and architecture are read from the image, which a
-    registry or an archive supplies, and an error can quote a registry's
-    reply. Printed raw, an escape sequence in them could rewrite the
-    terminal screen or title.
+    registry or an archive supplies, and an event or an error can quote a
+    registry's reply. Printed raw, an escape sequence in them could
+    rewrite the terminal screen or title.
     """
     return "".join(
         char if char.isprintable() else "?" for char in str(text)
     )
+
+
+class _Progress:
+    """Show API events on standard error while the install runs.
+
+    Events are records rather than text to parse: ``kind`` says what sort
+    of news an event is, and progress events carry ``current`` and
+    ``total``. On a terminal, progress rewrites one line. In a log or a
+    pipe only the steps are written, so the output stays short.
+    """
+
+    def __init__(self) -> None:
+        self.terminal = sys.stderr.isatty()
+        self.line_open = False
+
+    def __call__(self, event: OperationEvent) -> None:
+        if event.kind is EventKind.PROGRESS:
+            if self.terminal:
+                line = _clean(event.message)
+                if event.current is not None and event.total:
+                    percent = min(100, max(0, int(
+                        100 * event.current / event.total
+                    )))
+                    line += f" ({percent}%)"
+                width = shutil.get_terminal_size().columns - 1
+                # Carriage return, then ESC [ K: clear the line and redraw.
+                print(f"\r\x1b[K{line[:width]}", end="", file=sys.stderr,
+                      flush=True)
+                self.line_open = True
+            return
+        self.finish()
+        label = "" if event.kind is EventKind.INFO else f"{event.kind.value}: "
+        print(f"{label}{_clean(event.message)}", file=sys.stderr, flush=True)
+
+    def finish(self) -> None:
+        """Clear a progress line left on the terminal."""
+        if self.line_open:
+            print("\r\x1b[K", end="", file=sys.stderr, flush=True)
+            self.line_open = False
+
+
+def _failed(exc: ProotDistroError, hint: Optional[str] = None) -> int:
+    """Report an API error, and what to try next when there is advice."""
+    operation = exc.operation or "install"
+    print(f"{operation} failed: {_clean(exc)}", file=sys.stderr)
+    if hint:
+        print(hint, file=sys.stderr)
+    return 1
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -98,18 +164,41 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Install the requested image and report the resulting metadata."""
     args = _parser().parse_args(argv)
+    progress = _Progress()
 
     try:
-        # The facade shares state with the CLI when no RuntimeConfig is passed.
-        api = ProotDistro()
-
-        # install() returns ContainerInfo; there is no need to query the
-        # inventory again or parse command-line output.
-        container = api.install(args.image, name=args.name)
+        # The facade shares state with the CLI when no RuntimeConfig is
+        # passed. The event handler runs in this thread while install()
+        # works.
+        api = ProotDistro(event_handler=progress)
+        try:
+            # install() returns ContainerInfo; there is no need to query
+            # the inventory again or parse command-line output.
+            container = api.install(args.image, name=args.name)
+        finally:
+            # Leave the terminal on a clean line, however install ended.
+            progress.finish()
+    # Catch errors by class, never by message: the text is for people and
+    # may change between releases. Every class below is a ProotDistroError,
+    # so the last clause catches whatever the others leave.
+    except AlreadyExistsError as exc:
+        return _failed(exc, "Choose another name, or remove the existing "
+                            "container first.")
+    except AuthenticationError as exc:
+        return _failed(exc, "Check the image name: registries answer a "
+                            "missing image like a private one. A private "
+                            "image needs credentials (see build_image.py).")
+    except NotFoundError as exc:
+        return _failed(exc, "Check the image name or the archive path. A "
+                            "local archive path starts with /, ./, ../ "
+                            "or ~.")
+    except NetworkError as exc:
+        return _failed(exc, "Check the network connection and try again.")
+    except BusyError as exc:
+        return _failed(exc, "Another operation is using that container or "
+                            "image. Try again once it has finished.")
     except ProotDistroError as exc:
-        operation = exc.operation or "install"
-        print(f"{operation} failed: {_clean(exc)}", file=sys.stderr)
-        return 1
+        return _failed(exc)
     except KeyboardInterrupt:
         # The API has already cleaned up its worker before re-raising.
         print("Interrupted after PRoot-Distro cleanup.", file=sys.stderr)

@@ -94,6 +94,27 @@ def test_install_container(tmp_path, builders, capfd):
     assert container_names() == ["e2e-new"]
 
 
+def test_install_container_explains_a_taken_name(tmp_path, builders, capfd):
+    archive = rootfs_archive(tmp_path, builders)
+    module = load("install_container")
+    assert module.main([str(archive), "e2e-taken"]) == 0
+    capfd.readouterr()
+
+    assert module.main([str(archive), "e2e-taken"]) == 1
+
+    err = capfd.readouterr().err
+    assert "install failed:" in err
+    assert "Choose another name" in err
+
+
+def test_run_command_explains_a_missing_container(fake_proot, capfd):
+    assert load("run_command").main(["e2e-missing"]) == 1
+
+    err = capfd.readouterr().err
+    assert "start failed:" in err
+    assert "list_containers.py shows the installed containers" in err
+
+
 def test_run_command(builders, fake_proot, capfd):
     builders.make_container("e2e-run")
     module = load("run_command")

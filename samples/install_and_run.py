@@ -42,6 +42,7 @@ name already exists, the script exits without cleanup.
 """
 
 import argparse
+import math
 import os
 import subprocess
 import sys
@@ -76,7 +77,11 @@ if API_VERSION.split(".")[0] != "1":
     )
 # --- End of the sample preamble. ---
 
-from proot_distro.api import ProotDistro, ProotDistroError
+from proot_distro.api import (
+    ProotDistro,
+    ProotDistroError,
+    SessionStartupTimeoutError,
+)
 
 
 def _clean(text: object) -> str:
@@ -93,6 +98,25 @@ def _clean(text: object) -> str:
     )
 
 
+def _seconds(text: str) -> float:
+    """argparse type: a finite, positive number of seconds.
+
+    float() accepts "nan", "inf" and negative numbers, none of which is a
+    usable time limit.
+    """
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"not a number of seconds: {text!r}"
+        ) from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a positive number of seconds: {text!r}"
+        )
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     """Build the parser for installation and process-control options."""
     parser = argparse.ArgumentParser(
@@ -107,13 +131,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--startup-timeout",
-        type=float,
+        type=_seconds,
         default=30.0,
         help="maximum seconds for proot setup (default: 30)",
     )
     parser.add_argument(
         "--command-timeout",
-        type=float,
+        type=_seconds,
         default=60.0,
         help="maximum seconds for the guest command (default: 60)",
     )
@@ -220,6 +244,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # tracked guest process tree, even on this timeout path.
         print(
             f"Guest command exceeded {args.command_timeout:g} seconds.",
+            file=sys.stderr,
+        )
+        status = 1
+    except SessionStartupTimeoutError as exc:
+        # A subclass of OperationError, so it comes before the general
+        # clause: a time limit the caller chose deserves its own advice.
+        print(f"{exc.operation or 'start'} failed: {_clean(exc)}",
+              file=sys.stderr)
+        print(
+            f"Setting up proot took longer than {args.startup_timeout:g} "
+            "seconds. A slow device may need a larger --startup-timeout.",
             file=sys.stderr,
         )
         status = 1

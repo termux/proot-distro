@@ -1,17 +1,25 @@
 import importlib.util
 import inspect
+import io
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from proot_distro.api import (
+    AlreadyExistsError,
+    AuthenticationError,
+    BusyError,
     CredentialRequest,
     EventKind,
+    NetworkError,
+    NotFoundError,
     OperationCancelledError,
     OperationEvent,
     ProotDistro,
     ProotDistroError,
+    SessionStartupTimeoutError,
 )
 
 
@@ -110,6 +118,9 @@ def test_install_container_passes_image_and_name(monkeypatch, capsys):
     calls = []
 
     class FakeApi:
+        def __init__(self, **_options):
+            pass
+
         def install(self, image, *, name):
             calls.append((image, name))
             return SimpleNamespace(
@@ -516,6 +527,9 @@ def test_samples_report_keyboard_interrupt_without_traceback(
         module = _load(name)
 
         class FakeApi:
+            def __init__(self, **_options):
+                pass
+
             def __getattr__(self, _name):
                 def interrupted(*_args, **_kwargs):
                     raise KeyboardInterrupt
@@ -1054,6 +1068,9 @@ def test_samples_clean_recorded_image_metadata(
     )
 
     class Api:
+        def __init__(self, **_options):
+            pass
+
         def list_containers(self):
             return (container,)
 
@@ -1108,3 +1125,180 @@ def test_list_resources_cleans_the_command_lines_of_sessions(
 
     assert module.main([]) == 0
     _assert_cleaned(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("error_type, hint", [
+    (AlreadyExistsError, "Choose another name"),
+    (AuthenticationError, "registries answer a missing image like a private"),
+    (NotFoundError, "starts with /, ./, ../ or ~"),
+    (NetworkError, "Check the network connection"),
+    (BusyError, "Try again once it has finished"),
+])
+def test_install_container_suggests_a_next_step_by_error_class(
+    monkeypatch, capsys, error_type, hint,
+):
+    module = _load("install_container")
+
+    class Api(_FailingApi):
+        def install(self, image, *, name):
+            raise error_type("refused", operation="install")
+
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
+
+    assert module.main(["alpine", "box"]) == 1
+    err = capsys.readouterr().err
+    assert "install failed: refused" in err
+    assert hint in err
+
+
+def test_install_container_gives_no_advice_for_other_errors(
+    monkeypatch, capsys,
+):
+    module = _load("install_container")
+    monkeypatch.setattr(module, "ProotDistro", _facade(_FailingApi))
+
+    assert module.main(["alpine", "box"]) == 1
+    assert capsys.readouterr().err.count("\n") == 1
+
+
+class _Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def _install_reporting(module, monkeypatch, events):
+    """Make install() report *events* to the sample's handler."""
+
+    class Api:
+        def __init__(self, *, event_handler):
+            self.handler = event_handler
+
+        def install(self, image, *, name):
+            for event in events:
+                self.handler(event)
+            return SimpleNamespace(
+                name=name, image_reference=image, architecture="x86_64",
+            )
+
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
+
+
+def test_install_container_logs_steps_but_not_progress_off_a_terminal(
+    monkeypatch, capsys,
+):
+    module = _load("install_container")
+    _install_reporting(module, monkeypatch, [
+        OperationEvent("install", EventKind.INFO, "Pulling alpine"),
+        OperationEvent("install", EventKind.PROGRESS, "layer", 5, 10, "B"),
+        OperationEvent("install", EventKind.WARNING, "slow mirror"),
+    ])
+
+    assert module.main(["alpine", "box"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == "Pulling alpine\nwarning: slow mirror\n"
+    assert captured.out == "Installed box from alpine (x86_64).\n"
+
+
+def test_install_container_redraws_one_progress_line_on_a_terminal(
+    monkeypatch, capsys,
+):
+    module = _load("install_container")
+    terminal = _Terminal()
+    monkeypatch.setattr(sys, "stderr", terminal)
+    _install_reporting(module, monkeypatch, [
+        OperationEvent("install", EventKind.PROGRESS, "layer", 5, 10, "B"),
+        OperationEvent("install", EventKind.PROGRESS, HOSTILE, 10, 10, "B"),
+    ])
+
+    assert module.main(["alpine", "box"]) == 0
+    written = terminal.getvalue()
+    assert written.startswith("\r\x1b[Klayer (50%)\r\x1b[K")
+    _assert_cleaned(written.replace("\r\x1b[K", ""))
+    assert "(100%)" in written
+    # The line is cleared before the result is printed below it.
+    assert written.endswith("\r\x1b[K")
+    assert capsys.readouterr().out == "Installed box from alpine (x86_64).\n"
+
+
+@pytest.mark.parametrize("argv, command", [
+    (["box"], ["uname", "-a"]),
+    (["box", "ls", "-la"], ["ls", "-la"]),
+    (["box", "--", "ls", "-la"], ["ls", "-la"]),
+    (["box", "--", "--version"], ["--version"]),
+    # Regression: argparse already dropped the separator, and the sample
+    # dropped a second one -- the guest's own.
+    (["box", "--", "--", "x"], ["--", "x"]),
+])
+def test_run_command_passes_the_guest_command_through(
+    monkeypatch, argv, command,
+):
+    module = _load("run_command")
+    started = []
+
+    class Api:
+        def start(self, container, guest):
+            started.append((container, guest))
+            return _process_returning(0)
+
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
+
+    assert module.main(argv) == 0
+    assert started == [("box", command)]
+
+
+@pytest.mark.parametrize("error_type, hint", [
+    (NotFoundError, "list_containers.py shows the installed containers"),
+    (BusyError, "Try again once it has finished"),
+])
+def test_run_command_suggests_a_next_step_by_error_class(
+    monkeypatch, capsys, error_type, hint,
+):
+    module = _load("run_command")
+
+    class Api(_FailingApi):
+        def start(self, container, command):
+            raise error_type("refused", operation="start")
+
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
+
+    assert module.main(["box"]) == 1
+    err = capsys.readouterr().err
+    assert "start failed: refused" in err and hint in err
+
+
+@pytest.mark.parametrize("option", ["--startup-timeout", "--command-timeout"])
+@pytest.mark.parametrize("value", ["nan", "inf", "-1", "0", "soon"])
+def test_install_and_run_refuses_unusable_time_limits(
+    capsys, option, value,
+):
+    module = _load("install_and_run")
+
+    with pytest.raises(SystemExit) as exc:
+        module.main(["alpine", "box", option, value])
+
+    assert exc.value.code == 2
+    assert option in capsys.readouterr().err
+
+
+def test_install_and_run_explains_a_startup_timeout(monkeypatch, capsys):
+    module = _load("install_and_run")
+
+    class Api(_FailingApi):
+        def install(self, source, *, name, architecture):
+            return SimpleNamespace(
+                name=name, image_reference=source, architecture=None,
+            )
+
+        def inspect_start(self, name, command, *, environment):
+            return SimpleNamespace(inner_command=tuple(command), work_dir="/")
+
+        def start(self, name, command, **options):
+            raise SessionStartupTimeoutError("too slow", operation="start")
+
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
+
+    assert module.main(["alpine", "box", "--startup-timeout", "2.5"]) == 1
+    err = capsys.readouterr().err
+    assert "start failed: too slow" in err
+    assert "longer than 2.5 seconds" in err
+    assert "--startup-timeout" in err

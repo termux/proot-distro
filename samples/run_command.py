@@ -24,8 +24,8 @@ Install a container first, then provide its name and a command::
 
     python samples/run_command.py beginner-alpine uname -a
 
-Place ``--`` before a command option that should not be interpreted by this
-sample::
+Everything after the container name is the guest command. A ``--`` before
+it is optional and is removed::
 
     python samples/run_command.py beginner-alpine -- ls -la /
 
@@ -36,7 +36,7 @@ standard output, and standard error remain connected to the current terminal.
 import argparse
 import os
 import sys
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 # --- Sample preamble: the same in every sample, a test keeps it so. ---
 # Run from a source checkout, a sample imports the package beside it, so it
@@ -67,7 +67,12 @@ if API_VERSION.split(".")[0] != "1":
     )
 # --- End of the sample preamble. ---
 
-from proot_distro.api import ProotDistro, ProotDistroError
+from proot_distro.api import (
+    BusyError,
+    NotFoundError,
+    ProotDistro,
+    ProotDistroError,
+)
 
 
 def _clean(text: object) -> str:
@@ -86,30 +91,45 @@ def _clean(text: object) -> str:
 def _parser() -> argparse.ArgumentParser:
     """Build the command-line interface used by the example."""
     parser = argparse.ArgumentParser(
+        usage="%(prog)s [-h] container [--] [command ...]",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("container", help="name of an installed container")
-    parser.add_argument(
-        "command",
-        nargs=argparse.REMAINDER,
-        help="guest command and its arguments (default: uname -a)",
-    )
     return parser
 
 
-def _command(values: Sequence[str]) -> List[str]:
-    """Remove argparse's optional separator and provide a useful default."""
-    command = list(values)
-    if command and command[0] == "--":
-        command.pop(0)
-    return command or ["uname", "-a"]
+def _split(arguments: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Split the arguments into this sample's own and the guest command.
+
+    Everything after the first ``--`` is the guest command; without one,
+    everything after the container name is. Splitting here rather than
+    with argparse.REMAINDER gives the same result on every Python
+    version: whether REMAINDER keeps a ``--`` has changed between
+    releases, and removing it again would drop a ``--`` the guest command
+    itself starts with.
+    """
+    arguments = list(arguments)
+    if "--" in arguments:
+        separator = arguments.index("--")
+        return arguments[:separator], arguments[separator + 1:]
+    return arguments[:1], arguments[1:]
+
+
+def _failed(exc: ProotDistroError, hint: Optional[str] = None) -> int:
+    """Report an API error, and what to try next when there is advice."""
+    operation = exc.operation or "start"
+    print(f"{operation} failed: {_clean(exc)}", file=sys.stderr)
+    if hint:
+        print(hint, file=sys.stderr)
+    return 1
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Start the command, wait for it, and return a simple status code."""
-    args = _parser().parse_args(argv)
-    command = _command(args.command)
+    own, command = _split(sys.argv[1:] if argv is None else argv)
+    args = _parser().parse_args(own)
+    command = command or ["uname", "-a"]
 
     try:
         api = ProotDistro()
@@ -121,10 +141,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # reaps the tracked process tree if waiting raises an exception.
         with api.start(args.container, command) as process:
             returncode = process.wait()
+    # Errors are told apart by class, never by message text.
+    except NotFoundError as exc:
+        return _failed(exc, "Install it first. list_containers.py shows the "
+                            "installed containers.")
+    except BusyError as exc:
+        return _failed(exc, "Another operation, such as an install or a "
+                            "backup, is using the container. Try again once "
+                            "it has finished.")
     except ProotDistroError as exc:
-        operation = exc.operation or "start"
-        print(f"{operation} failed: {_clean(exc)}", file=sys.stderr)
-        return 1
+        return _failed(exc)
     except KeyboardInterrupt:
         print("Interrupted after PRoot-Distro cleanup.", file=sys.stderr)
         return 130
