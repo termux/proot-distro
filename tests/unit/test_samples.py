@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import inspect
 import io
@@ -407,6 +408,9 @@ def test_stream_archives_hashes_backup_and_restore(monkeypatch, tmp_path, capsys
         def restore(self, stream):
             restored.append(stream.read())
             return SimpleNamespace(container=SimpleNamespace(name="demo"))
+
+        def list_containers(self):
+            return ()
 
     monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
     assert module.main(["backup", "demo", str(archive)]) == 0
@@ -1394,3 +1398,153 @@ def test_list_resources_json_keeps_every_field_and_the_exact_text(
     assert document["sessions"][0]["command"] == ["sh", "-c", HOSTILE]
     assert document["search"]["hits"][0]["description"] == HOSTILE
     assert document["search"]["total"] == 1
+
+
+class _Stdio:
+    """A standard stream: text written to it, bytes in .buffer."""
+
+    def __init__(self, data=b"", *, tty=False, buffer=None):
+        self.buffer = buffer if buffer is not None else io.BytesIO(data)
+        self.tty = tty
+        self.text = []
+
+    def isatty(self):
+        return self.tty
+
+    def write(self, text):
+        self.text.append(text)
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+def _archive_api(written=b"archive-data", existing=(), restored=None,
+                 fail_after_writing=None):
+    class Api:
+        def backup(self, container, stream, *, compression):
+            stream.write(written)
+            if fail_after_writing is not None:
+                raise fail_after_writing
+            return SimpleNamespace(container=container,
+                                   compression=compression)
+
+        def restore(self, stream):
+            restored.append(stream.read())
+            return SimpleNamespace(container=SimpleNamespace(name="demo"))
+
+        def list_containers(self):
+            return tuple(SimpleNamespace(name=name) for name in existing)
+    return Api
+
+
+def test_stream_archives_backs_up_to_standard_output(monkeypatch, capsys):
+    module = _load("stream_archives")
+    stdout = _Stdio()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(module, "ProotDistro", _facade(_archive_api()))
+
+    assert module.main(["backup", "demo", "-", "--compression", "xz"]) == 0
+    assert stdout.buffer.getvalue() == b"archive-data"
+    # Not a word of text on standard output: it carries the archive.
+    assert stdout.text == []
+    err = capsys.readouterr().err
+    assert "Wrote 12 bytes for demo using xz." in err
+    assert hashlib.sha256(b"archive-data").hexdigest() in err
+
+
+def test_stream_archives_refuses_to_write_an_archive_to_a_terminal(
+    monkeypatch, capsys,
+):
+    module = _load("stream_archives")
+    stdout = _Stdio(tty=True)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(module, "ProotDistro", _facade(_FailingApi))
+
+    assert module.main(["backup", "demo", "-"]) == 2
+    assert stdout.buffer.getvalue() == b""
+    assert "Refusing to write a binary archive to a terminal" in (
+        capsys.readouterr().err
+    )
+
+
+def test_stream_archives_reports_a_reader_that_stopped_early(
+    monkeypatch, capsys,
+):
+    module = _load("stream_archives")
+    discarded = []
+
+    class ClosedPipe(io.BytesIO):
+        def write(self, data):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(sys, "stdout", _Stdio(buffer=ClosedPipe()))
+    monkeypatch.setattr(module, "_discard_stdout",
+                        lambda: discarded.append(True))
+    monkeypatch.setattr(module, "ProotDistro", _facade(_archive_api()))
+
+    assert module.main(["backup", "demo", "-"]) == 1
+    assert discarded == [True]
+    err = capsys.readouterr().err
+    assert "stopped before the end" in err
+    assert "Traceback" not in err
+
+
+def test_stream_archives_says_a_streamed_archive_is_incomplete(
+    monkeypatch, capsys,
+):
+    module = _load("stream_archives")
+    stdout = _Stdio()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(module, "ProotDistro", _facade(_archive_api(
+        written=b"part", fail_after_writing=_raw_error(
+            ProotDistroError, HOSTILE, operation="backup"),
+    )))
+
+    assert module.main(["backup", "demo", "-"]) == 1
+    assert stdout.buffer.getvalue() == b"part"
+    err = capsys.readouterr().err
+    _assert_cleaned(err)
+    assert "not a complete archive" in err
+
+
+def test_stream_archives_restores_from_standard_input(monkeypatch, capsys):
+    module = _load("stream_archives")
+    restored = []
+    monkeypatch.setattr(sys, "stdin", _Stdio(b"archive-data"))
+    monkeypatch.setattr(module, "ProotDistro",
+                        _facade(_archive_api(restored=restored)))
+
+    assert module.main(["restore", "-"]) == 0
+    assert restored == [b"archive-data"]
+    assert "Restored demo from 12 bytes." in capsys.readouterr().out
+
+
+def test_stream_archives_refuses_to_read_an_archive_from_a_terminal(
+    monkeypatch, capsys,
+):
+    module = _load("stream_archives")
+    monkeypatch.setattr(sys, "stdin", _Stdio(b"typed", tty=True))
+    monkeypatch.setattr(module, "ProotDistro", _facade(_FailingApi))
+
+    assert module.main(["restore", "-"]) == 2
+    assert "Refusing to read an archive from a terminal" in (
+        capsys.readouterr().err
+    )
+
+
+def test_stream_archives_says_when_a_restore_replaced_a_container(
+    monkeypatch, tmp_path, capsys,
+):
+    module = _load("stream_archives")
+    archive = tmp_path / "demo.tar.gz"
+    archive.write_bytes(b"archive-data")
+    restored = []
+    monkeypatch.setattr(module, "ProotDistro", _facade(_archive_api(
+        existing=("other", "demo"), restored=restored,
+    )))
+
+    assert module.main(["restore", str(archive)]) == 0
+    assert "Replaced the existing container demo from 12 bytes." in (
+        capsys.readouterr().out
+    )

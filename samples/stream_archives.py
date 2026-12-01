@@ -30,18 +30,31 @@ Examples::
     python samples/stream_archives.py backup my-container backup.tar.gz
     python samples/stream_archives.py restore backup.tar.gz
 
+An archive of ``-`` means standard output for a backup and standard input
+for a restore, so a backup can go through a pipe to another program or
+machine without a temporary file::
+
+    python samples/stream_archives.py backup my-container - |
+        ssh other-host 'cat > my-container.tar.gz'
+    ssh other-host 'cat my-container.tar.gz' |
+        python samples/stream_archives.py restore -
+
 Because a stream has no filename, backup compression cannot be inferred from
 the suffix. The ``backup`` command therefore defaults to gzip and passes it
-explicitly. It opens the destination exclusively and removes partial output if
-the operation fails. The API does not close, seek, or flush caller-owned
-streams; this script owns those responsibilities through ``with`` blocks.
+explicitly. It opens a destination file exclusively and removes partial
+output if the operation fails; what already went down a pipe cannot be taken
+back, so the sample says the receiver holds an incomplete archive instead.
+The API does not close, seek, or flush caller-owned streams; this script
+owns those responsibilities.
 
 Restore installs the container under the name stored in the archive. If a
 container with that name already exists, it is replaced in place and its
 current contents are lost. Back it up first, or rename it, if you need it.
+The sample says afterwards whether a container was replaced.
 """
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import os
 from pathlib import Path
@@ -152,7 +165,10 @@ def _parser() -> argparse.ArgumentParser:
 
     backup = commands.add_parser("backup", help="stream a container backup")
     backup.add_argument("container", help="installed container name")
-    backup.add_argument("archive", type=Path, help="new host archive path")
+    backup.add_argument(
+        "archive",
+        help="new host archive path, or - for standard output",
+    )
     backup.add_argument(
         "--compression",
         choices=("none", "gzip", "bzip2", "xz", "zstd"),
@@ -165,8 +181,15 @@ def _parser() -> argparse.ArgumentParser:
         help="restore a streamed backup (replaces a container of the same "
              "name)",
     )
-    restore.add_argument("archive", type=Path, help="existing host archive path")
+    restore.add_argument(
+        "archive",
+        help="existing host archive path, or - for standard input",
+    )
     return parser
+
+
+def _compression(name: str) -> Optional[str]:
+    return None if name == "none" else name
 
 
 def _backup(pd: ProotDistro, container: str, archive: Path, compression: str) -> int:
@@ -178,9 +201,7 @@ def _backup(pd: ProotDistro, container: str, archive: Path, compression: str) ->
             created = True
             stream = HashingWriter(raw)
             result = pd.backup(
-                container,
-                stream,
-                compression=None if compression == "none" else compression,
+                container, stream, compression=_compression(compression),
             )
             # The API does not flush caller-owned streams. Flush and fsync here
             # before reporting that the archive was saved successfully.
@@ -209,16 +230,90 @@ def _backup(pd: ProotDistro, container: str, archive: Path, compression: str) ->
         return 1
 
 
-def _restore(pd: ProotDistro, archive: Path) -> int:
+def _discard_stdout() -> None:
+    """Point standard output at /dev/null after its reader went away.
+
+    Bytes the failed write left in Python's buffer would otherwise be
+    flushed again at exit, and fail again, with an "Exception ignored"
+    report.
+    """
     try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (OSError, ValueError):
+        pass
+
+
+def _backup_to_stdout(pd: ProotDistro, container: str, compression: str) -> int:
+    """Stream a backup to standard output: a pipe, a socket or a file.
+
+    Every message goes to standard error, which keeps the archive clean.
+    """
+    if sys.stdout.isatty():
+        print("Refusing to write a binary archive to a terminal. Redirect "
+              "standard output to a file or a pipe.", file=sys.stderr)
+        return 2
+    raw = sys.stdout.buffer
+    stream = HashingWriter(raw)
+    try:
+        result = pd.backup(
+            container, stream, compression=_compression(compression),
+        )
+        raw.flush()
+    except BrokenPipeError:
+        _discard_stdout()
+        print("backup failed: the program reading the archive stopped "
+              "before the end.", file=sys.stderr)
+        return 1
+    except (OSError, ProotDistroError) as exc:
+        operation = getattr(exc, "operation", "") or "backup"
+        print(f"{operation} failed: {_clean(exc)}", file=sys.stderr)
+        print("What was already written is not a complete archive.",
+              file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted; what was already written is not a complete "
+              "archive.", file=sys.stderr)
+        return 130
+    print(
+        f"Wrote {stream.bytes_written} bytes for {result.container} "
+        f"using {result.compression}.",
+        file=sys.stderr,
+    )
+    print(f"SHA-256: {stream.hexdigest()}", file=sys.stderr)
+    return 0
+
+
+def _restore(pd: ProotDistro, archive: Optional[Path]) -> int:
+    """Restore from *archive*, or from standard input when it is None."""
+    if archive is None and sys.stdin.isatty():
+        print("Refusing to read an archive from a terminal. Redirect "
+              "standard input from a file or a pipe.", file=sys.stderr)
+        return 2
+    try:
+        # Containers present before the restore: one of them may be the
+        # one the archive replaces. Its name is inside the archive, so it
+        # is known only afterwards.
+        existing = {container.name for container in pd.list_containers()}
         # HashingReader remains owned by this function. restore() consumes it
-        # sequentially but does not close or seek the underlying file.
-        with archive.open("rb") as raw:
+        # sequentially but does not close or seek the underlying file, and
+        # standard input is left open for whoever owns it.
+        source = (
+            nullcontext(sys.stdin.buffer) if archive is None
+            else archive.open("rb")
+        )
+        with source as raw:
             stream = HashingReader(raw)
             result = pd.restore(stream)
-        print(
-            f"Restored {result.container.name} from {stream.bytes_read} bytes."
-        )
+        name = result.container.name
+        if name in existing:
+            print(f"Replaced the existing container {name} from "
+                  f"{stream.bytes_read} bytes.")
+        else:
+            print(f"Restored {name} from {stream.bytes_read} bytes.")
         print(f"SHA-256: {stream.hexdigest()}")
         return 0
     except KeyboardInterrupt:
@@ -240,9 +335,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"{exc.operation or 'initialize'} failed: {_clean(exc)}",
               file=sys.stderr)
         return 1
+    # A file that is really called "-" can still be named as ./-.
     if args.command == "backup":
-        return _backup(pd, args.container, args.archive, args.compression)
-    return _restore(pd, args.archive)
+        if args.archive == "-":
+            return _backup_to_stdout(pd, args.container, args.compression)
+        return _backup(pd, args.container, Path(args.archive),
+                       args.compression)
+    return _restore(pd, None if args.archive == "-" else Path(args.archive))
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ import hashlib
 import importlib.util
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -198,6 +200,39 @@ def test_stream_archives_round_trip(tmp_path, builders, capfd):
     assert f"SHA-256: {digest}" in restore_out
     note = Path(container_rootfs("e2e-stream")) / "etc" / "e2e-note"
     assert note.read_bytes() == b"kept\n"
+
+
+def _sample_process(name, *arguments, **options):
+    """Run a sample as its own process, as a shell pipeline would."""
+    return subprocess.run(
+        [sys.executable, "-s", str(SAMPLES / f"{name}.py"), *arguments],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+        **options,
+    )
+
+
+def test_stream_archives_through_a_pipe(builders):
+    builders.make_container("e2e-pipe", files={"/etc/e2e-note": b"piped\n"})
+
+    backup = _sample_process("stream_archives", "backup", "e2e-pipe", "-",
+                             stdin=subprocess.DEVNULL)
+    assert backup.returncode == 0, backup.stderr
+    digest = hashlib.sha256(backup.stdout).hexdigest()
+    assert f"SHA-256: {digest}".encode() in backup.stderr
+
+    # Back over the same pipe while the container still exists: replaced.
+    restore = _sample_process("stream_archives", "restore", "-",
+                              input=backup.stdout)
+    assert restore.returncode == 0, restore.stderr
+    assert b"Replaced the existing container e2e-pipe" in restore.stdout
+
+    ProotDistro().remove_container("e2e-pipe")
+    restore = _sample_process("stream_archives", "restore", "-",
+                              input=backup.stdout)
+    assert restore.returncode == 0, restore.stderr
+    assert b"Restored e2e-pipe" in restore.stdout
+    note = Path(container_rootfs("e2e-pipe")) / "etc" / "e2e-note"
+    assert note.read_bytes() == b"piped\n"
 
 
 def test_build_image(tmp_path, capfd):
