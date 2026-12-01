@@ -62,6 +62,7 @@ inline comments before adapting them for an application.
 | `storage_janitor.py` | Joining image and container records by `image_id`, a dry run by default, removing unused cached images and orphan layers, and carrying on past a busy image. |
 | `snapshots.py` | Dated backups to paths with checksums and rotation, verified rollback with confirmation, and a guard that snapshots, runs a risky command, and rolls back when it fails. |
 | `throwaway_container.py` | A `docker run --rm` equivalent: separate storage with `RuntimeConfig` (temporary, or kept with `--store`), `run` or `start`, copying files in and out, and cleanup that holds after failures, Ctrl-C and killed runs. |
+| `tour.py` | A guided, step-by-step walk through most of the API in storage of its own: each step prints its code, waits for Enter, then runs it. `--yes` runs it unattended. |
 | `container_manager_tui.py` | A complete interactive terminal interface: views of containers, images, and sessions; installing, renaming, backing up, resetting, and removing containers; opening shells; removing images; stopping sessions. Operations run in a background thread with progress and cancellation. |
 
 The TUI sample uses Python's standard-library `curses` module and has no extra

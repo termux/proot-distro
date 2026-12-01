@@ -37,7 +37,7 @@ SAMPLES = Path(__file__).parents[2] / "samples"
 # a server, or fails with status 7 after saying so.
 FAKE_PROOT = """#!/bin/sh
 case "$*" in
-    *pd-sample-sleep*) exec sleep 60 ;;
+    *pd-sample-sleep*|*"sleep 1; done"*) exec sleep 60 ;;
     *pd-sample-exit-7*) echo 'service failed: boom'; exit 7 ;;
     *pd-sample-listen-*)
         port=$(printf '%s\\n' "$*" | sed -n 's/.*pd-sample-listen-\\([0-9]*\\).*/\\1/p')
@@ -905,3 +905,50 @@ def test_container_manager_tui_shows_its_views_and_quits(tmp_path, builders):
     finally:
         tui.close()
     assert b"Traceback" not in tui.written
+
+
+def test_tour_runs_every_step_and_leaves_nothing(
+        tmp_path, builders, fake_proot, capfd):
+    archive = rootfs_archive(tmp_path, builders)
+
+    status = load("tour").main(["--yes", "--offline", "--image",
+                                str(archive)])
+
+    out = capfd.readouterr().out
+    assert status == 0, out
+    assert "== 1/13 Storage of its own ==" in out
+    assert out.rstrip().endswith("show each part at work.")
+    # The code shown is the code run: a line of each step's body.
+    assert "    t.pd = ProotDistro(config, event_handler=show_event)" in out
+    assert "    t.pd.sync(site, f\"{t.name}:/srv/site\", checksum=True, " \
+        "delete=True)" in out
+    assert out.count("(skipped here)") == 2   # search, run()
+    assert "Installed: ContainerInfo(name='tour'" in out
+    assert "Moved back: <h1>hello</h1>" in out
+    assert "Synced: ['css', 'css/style.css', 'index.html']" in out
+    assert re.search(r"Running: \[\d+\]", out)
+    assert re.search(r"Restored tour beside \['tour', 'tour-before'\]", out)
+    assert "Not for this container:" in out
+    assert "Cancelled. Installed: ['tour']" in out
+    assert "That was the tour." in out
+    assert sorted(Path(tempfile.gettempdir()).glob("pd-tour-*")) == []
+    # The default storage, shared with the CLI, was never touched.
+    assert container_names() == []
+
+
+def test_tour_stops_when_asked_and_still_cleans_up(
+        tmp_path, builders, fake_proot, monkeypatch, capfd):
+    archive = rootfs_archive(tmp_path, builders)
+    module = load("tour")
+    monkeypatch.setattr(sys, "stdin", type("Tty", (), {
+        "isatty": staticmethod(lambda: True),
+    })())
+    answers = iter(["", "", "q"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+
+    assert module.main(["--offline", "--image", str(archive)]) == 0
+
+    out = capfd.readouterr().out
+    assert "Installed: ContainerInfo(name='tour'" in out
+    assert "Stopped." in out
+    assert sorted(Path(tempfile.gettempdir()).glob("pd-tour-*")) == []
