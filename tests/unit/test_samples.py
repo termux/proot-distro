@@ -4,6 +4,7 @@ import inspect
 import io
 import json
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1332,13 +1333,16 @@ def _inventory_api(containers=(), images=(), sessions=(), search=None):
 
 
 def _image(**fields):
+    """An ImageInfo as list_images() makes them: a tagged image's
+    identifier is its reference."""
     values = dict(
-        identifier="abc", reference="alpine:3.21", repository="library/alpine",
+        reference="alpine:3.21", repository="library/alpine",
         architecture="x86_64", image_id="sha256:" + "1" * 64,
         size_bytes=1024, layer_count=3, missing_layers=0,
-        created=None, cached_at=1.5,
+        created=None, cached_at=time.time(),
     )
     values.update(fields)
+    values.setdefault("identifier", values["reference"] or "abc")
     return ImageInfo(**values)
 
 
@@ -1886,3 +1890,122 @@ def test_background_service_waits_on_the_redirected_port(monkeypatch):
     assert module.main(["start", "box", "--port", "8080", "--redirect-ports",
                         "--", "httpd"]) == 0
     assert waited == [2080, 8080]
+
+
+def _janitor_api(images, containers=(), removed=None, failures=None,
+                 cleared=None):
+    failures = failures or {}
+
+    class Api:
+        def list_images(self):
+            return tuple(images)
+
+        def list_containers(self):
+            return tuple(containers)
+
+        def remove_image(self, identifier, *, architecture):
+            if identifier in failures:
+                raise failures[identifier]
+            removed.append((identifier, architecture))
+            return SimpleNamespace(removed=())
+
+        def clear_cache(self, *, orphan=False, build_cache=False):
+            cleared.append("build" if build_cache else "orphan")
+            return SimpleNamespace(bytes_reclaimed=2048)
+    return Api
+
+
+def test_storage_janitor_asks_before_removing(monkeypatch, capsys):
+    module = _load("storage_janitor")
+    removed, cleared = [], []
+    image = _image(reference="old:1", image_id="sha256:" + "2" * 64)
+    monkeypatch.setattr(module, "ProotDistro", _facade(_janitor_api(
+        [image], removed=removed, cleared=cleared,
+    )))
+    monkeypatch.setattr(sys, "stdin", _Stdio(tty=True))
+    answers = iter(["n", "yes"])
+    questions = []
+    monkeypatch.setattr("builtins.input",
+                        lambda question: questions.append(question)
+                        or next(answers))
+
+    assert module.main(["--apply", "--build-cache"]) == 0
+    assert removed == [] and cleared == []
+    assert "Nothing was removed." in capsys.readouterr().out
+
+    assert module.main(["--apply", "--build-cache"]) == 0
+    assert removed == [("old:1", "x86_64")]
+    assert cleared == ["orphan", "build"]
+    assert questions[0] == (
+        "Remove 1 image(s) and delete the layers no image uses and clear "
+        "the build cache? [y/N] "
+    )
+    out = capsys.readouterr().out
+    assert "Freed 2.0 KiB of orphan layers." in out
+    assert "Freed 2.0 KiB of build cache." in out
+
+
+def test_storage_janitor_keeps_used_and_imprecise_images(monkeypatch, capsys):
+    module = _load("storage_janitor")
+    removed, cleared = [], []
+    used = _image(reference="used:1", image_id="sha256:" + "3" * 64)
+    no_id = _image(reference="old:1", image_id=None)
+    no_arch = _image(reference="other:1", image_id="sha256:" + "4" * 64,
+                     architecture=None)
+    container = ContainerInfo("box", "used:1", "x86_64",
+                              "sha256:" + "3" * 64)
+    monkeypatch.setattr(module, "ProotDistro", _facade(_janitor_api(
+        [used, no_id, no_arch], [container], removed, cleared=cleared,
+    )))
+
+    assert module.main(["--apply", "--yes"]) == 0
+    # Only the orphan layers were cleared; no image could be removed
+    # without risking one a container uses.
+    assert removed == [] and cleared == ["orphan"]
+    out = capsys.readouterr().out
+    assert "used:1 [x86_64] 1.0 KiB, 3 layers, 0 days old: used by box" in out
+    assert "old:1 [x86_64]" in out and "kept: no image ID recorded" in out
+    assert "other:1 [?]" in out and "kept: no architecture recorded" in out
+
+
+def test_storage_janitor_carries_on_past_a_busy_image(monkeypatch, capsys):
+    module = _load("storage_janitor")
+    removed, cleared = [], []
+    images = [_image(reference=f"img{i}:1", image_id=f"sha256:{i}" * 1)
+              for i in range(3)]
+    monkeypatch.setattr(module, "ProotDistro", _facade(_janitor_api(
+        images, removed=removed, cleared=cleared, failures={
+            "img0:1": BusyError("locked by a build", operation="remove_image"),
+            "img1:1": NotFoundError("gone", operation="remove_image"),
+        },
+    )))
+
+    assert module.main(["--apply", "--yes"]) == 1
+    assert removed == [("img2:1", "x86_64")]
+    assert cleared == ["orphan"]
+    captured = capsys.readouterr()
+    assert "Kept img0:1: locked by a build" in captured.err
+    assert "Removed 1 image(s)." in captured.out
+
+
+def test_storage_janitor_cleans_what_it_prints(monkeypatch, capsys):
+    module = _load("storage_janitor")
+    image = _image(reference=HOSTILE, architecture=HOSTILE)
+    monkeypatch.setattr(module, "ProotDistro", _facade(_janitor_api(
+        [image], removed=[], cleared=[],
+    )))
+
+    assert module.main([]) == 0
+    out = capsys.readouterr().out
+    _assert_cleaned(out)
+    assert out.count(CLEANED) == 2
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf", "soon"])
+def test_storage_janitor_refuses_unusable_ages(value):
+    module = _load("storage_janitor")
+
+    with pytest.raises(SystemExit) as exc:
+        module.main(["--older-than", value])
+
+    assert exc.value.code == 2

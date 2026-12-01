@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
 import socket
 import subprocess
@@ -438,3 +439,94 @@ def test_background_service_reports_what_it_cannot_find(fake_proot, capfd):
     err = capfd.readouterr().err
     assert "start_detached failed:" in err
     assert "list_containers.py shows the installed containers" in err
+
+
+def two_images(tmp_path):
+    """e2e/used:1, installed as a container, and e2e/unused:1, not."""
+    pd = ProotDistro()
+    for name, install_as in (("used", "e2e-user"), ("unused", None)):
+        context = tmp_path / name
+        (context / "rootfs" / "etc").mkdir(parents=True)
+        # Different content, so the images share no layer.
+        (context / "rootfs" / "etc" / "hostname").write_text(f"{name}\n")
+        (context / "Dockerfile").write_text("FROM scratch\nCOPY rootfs/ /\n")
+        pd.build(context, tags=[f"e2e/{name}:1"], install_as=install_as)
+
+
+def image_references():
+    return sorted(image.reference for image in ProotDistro().list_images())
+
+
+def test_storage_janitor_reports_without_removing(tmp_path, capfd):
+    two_images(tmp_path)
+
+    assert load("storage_janitor").main([]) == 0
+
+    out = capfd.readouterr().out
+    assert re.search(r"e2e/used:1 \[\w+\] .*: used by e2e-user", out)
+    assert re.search(r"e2e/unused:1 \[\w+\] .*: unused, would be removed",
+                     out)
+    assert "Unused: 1 image(s)" in out
+    assert "Nothing was removed." in out
+    assert image_references() == ["e2e/unused:1", "e2e/used:1"]
+
+
+def cache_bytes():
+    total = 0
+    for folder, _dirs, files in os.walk(ProotDistro().config.cache_dir):
+        total += sum(os.lstat(os.path.join(folder, name)).st_size
+                     for name in files)
+    return total
+
+
+def test_storage_janitor_removes_unused_images_and_their_layers(
+        tmp_path, capfd):
+    two_images(tmp_path)
+    before = cache_bytes()
+
+    assert load("storage_janitor").main(["--apply", "--yes"]) == 0
+
+    out = capfd.readouterr().out
+    assert "Removed 1 image(s)." in out
+    # remove_image took the unshared layers with it; nothing was orphaned.
+    assert "Freed 0 B of orphan layers." in out
+    assert cache_bytes() < before
+    assert image_references() == ["e2e/used:1"]
+    assert [c.name for c in ProotDistro().list_containers()] == ["e2e-user"]
+
+
+def test_storage_janitor_deletes_orphan_layers(builders, capfd):
+    _digest, size, _diff = builders.seed_cached_layer([
+        {"name": "orphan", "type": "file", "data": b"left behind" * 100},
+    ])
+
+    assert load("storage_janitor").main(["--apply", "--yes"]) == 0
+
+    out = capfd.readouterr().out
+    assert "Removed 0 image(s)." in out
+    freed = re.search(r"Freed (\d+) B of orphan layers\.", out)
+    assert freed and int(freed.group(1)) >= size, out
+
+
+@pytest.mark.parametrize("argv", [
+    ["--keep", "e2e/unused:*"],
+    ["--older-than", "1"],
+])
+def test_storage_janitor_keeps_what_it_is_told_to(tmp_path, capfd, argv):
+    two_images(tmp_path)
+
+    assert load("storage_janitor").main(["--apply", "--yes", *argv]) == 0
+
+    assert "Removed 0 image(s)." in capfd.readouterr().out
+    assert image_references() == ["e2e/unused:1", "e2e/used:1"]
+
+
+def test_storage_janitor_will_not_apply_unasked_without_a_terminal(
+        tmp_path, capfd):
+    two_images(tmp_path)
+
+    # pytest's standard input is not a terminal: no one could answer.
+    assert load("storage_janitor").main(["--apply"]) == 2
+
+    assert "add --yes" in capfd.readouterr().err
+    assert image_references() == ["e2e/unused:1", "e2e/used:1"]
