@@ -28,15 +28,20 @@ Examples::
 
     python samples/list_resources.py
     python samples/list_resources.py --search alpine --limit 5
+    python samples/list_resources.py --json > inventory.json
 
 The records returned by the API are immutable dataclasses. Applications should
 use their fields, rather than parsing the human-readable output of the CLI.
-All documented API failures derive from ``ProotDistroError`` and include the
-operation name that failed.
+``--json`` shows the other direction: ``dataclasses.asdict()`` turns the same
+records into JSON that another program can read. All documented API failures
+derive from ``ProotDistroError`` and include the operation name that failed.
 """
 
 import argparse
+from dataclasses import asdict
+import json
 import os
+import shlex
 import sys
 from typing import Optional, Sequence
 
@@ -97,6 +102,10 @@ def _size(value: int) -> str:
     return f"{value} B"
 
 
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
 def _parser() -> argparse.ArgumentParser:
     """Build this sample's command-line parser."""
     parser = argparse.ArgumentParser(
@@ -114,7 +123,80 @@ def _parser() -> argparse.ArgumentParser:
         default=5,
         help="maximum search results to display (default: 5)",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print one JSON document instead of text",
+    )
     return parser
+
+
+def _print_json(containers, images, sessions, search) -> None:
+    """Print every record as JSON, field for field.
+
+    asdict() follows nested records (a search's hits) and keeps tuples,
+    which json writes as arrays. complete is a property, not a field, so
+    it is added by hand. ensure_ascii escapes every control and non-ASCII
+    character as \\uXXXX: the text arrives exact, and printing the
+    document cannot drive the terminal.
+    """
+    document = {
+        "api_version": API_VERSION,
+        "containers": [asdict(container) for container in containers],
+        "images": [
+            dict(asdict(image), complete=image.complete) for image in images
+        ],
+        "sessions": [asdict(session) for session in sessions],
+    }
+    if search is not None:
+        document["search"] = asdict(search)
+    print(json.dumps(document, indent=2, ensure_ascii=True))
+
+
+def _print_text(containers, images, sessions, search) -> None:
+    """Print the records for people, cleaning third-party text."""
+    print(f"Containers ({len(containers)}):")
+    for container in containers:
+        origin = _clean(container.image_reference or "local archive")
+        architecture = _clean(container.architecture or "unknown architecture")
+        print(f"  {container.name}: {origin} [{architecture}]")
+    if not containers:
+        print("  (none)")
+
+    print(f"\nCached images ({len(images)}):")
+    for image in images:
+        state = (
+            "complete" if image.complete
+            else f"{image.missing_layers} missing"
+        )
+        reference = _clean(image.reference or image.identifier)
+        print(
+            f"  {reference}: {_size(image.size_bytes)}, "
+            f"{_plural(image.layer_count, 'layer')}, {state}"
+        )
+    if not images:
+        print("  (none)")
+
+    print(f"\nLive sessions ({len(sessions)}):")
+    for session in sessions:
+        # shlex.join quotes each argument, so "sh -c 'a b'" stays readable
+        # as the three arguments it is.
+        command = _clean(shlex.join(session.command)) or "(interactive)"
+        mode = "detached" if session.detached else "foreground"
+        print(
+            f"  pid {session.pid}: {session.container} "
+            f"[{session.kind}, {mode}] {command}"
+        )
+    if not sessions:
+        print("  (none)")
+
+    if search is not None:
+        print(f"\nDocker Hub results ({search.total} total):")
+        for hit in search.hits:
+            marker = " [official]" if hit.official else ""
+            print(f"  {_clean(hit.name)}{marker}: {_clean(hit.description)}")
+        if not search.hits:
+            print("  (none)")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -132,48 +214,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         images = pd.list_images()
         sessions = pd.list_sessions()
 
-        print(f"Containers ({len(containers)}):")
-        for container in containers:
-            origin = _clean(container.image_reference or "local archive")
-            architecture = _clean(
-                container.architecture or "unknown architecture"
-            )
-            print(f"  {container.name}: {origin} [{architecture}]")
-        if not containers:
-            print("  (none)")
-
-        print(f"\nCached images ({len(images)}):")
-        for image in images:
-            state = "complete" if image.complete else "incomplete"
-            reference = _clean(image.reference or image.identifier)
-            print(
-                f"  {reference}: {_size(image.size_bytes)}, "
-                f"{image.layer_count} layers, {state}"
-            )
-        if not images:
-            print("  (none)")
-
-        print(f"\nLive sessions ({len(sessions)}):")
-        for session in sessions:
-            command = _clean(" ".join(session.command)) or "(interactive)"
-            mode = "detached" if session.detached else "foreground"
-            print(
-                f"  pid {session.pid}: {session.container} "
-                f"[{session.kind}, {mode}] {command}"
-            )
-        if not sessions:
-            print("  (none)")
-
+        # Unlike the inventory calls above, search() makes a network
+        # request to the public Docker Hub search service.
+        search = None
         if args.search is not None:
-            # Unlike the inventory calls above, search() makes a network
-            # request to the public Docker Hub search service.
-            result = pd.search(args.search, limit=args.limit)
-            print(f"\nDocker Hub results ({result.total} total):")
-            for hit in result.hits:
-                marker = " [official]" if hit.official else ""
-                print(f"  {_clean(hit.name)}{marker}: {_clean(hit.description)}")
-            if not result.hits:
-                print("  (none)")
+            search = pd.search(args.search, limit=args.limit)
     except ProotDistroError as exc:
         # Specific subclasses can be caught when an application has a recovery
         # strategy. This reporting-only sample handles the common base class.
@@ -183,6 +228,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)
         return 130
+
+    if args.json:
+        _print_json(containers, images, sessions, search)
+    else:
+        _print_text(containers, images, sessions, search)
     return 0
 
 

@@ -54,7 +54,7 @@ inline comments before adapting them for an application.
 
 | Script | Demonstrates |
 |---|---|
-| `list_resources.py` | Container, image, and session inventories; optional Docker Hub search; immutable result records; typed errors. |
+| `list_resources.py` | Container, image, and session inventories; optional Docker Hub search; immutable result records; JSON output with `--json`; typed errors. |
 | `install_and_run.py` | Image installation, command inspection, foreground sessions, captured output, timeouts, and optional cleanup. |
 | `stream_archives.py` | Caller-owned binary streams, streamed backup and restore, checksums, and partial-output cleanup. |
 | `build_image.py` | Builds, structured events, cancellation, build arguments, isolated storage, credential providers, and optional pushes. |

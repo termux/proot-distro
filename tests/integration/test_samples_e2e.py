@@ -10,6 +10,7 @@ them.
 
 import hashlib
 import importlib.util
+import json
 import re
 from pathlib import Path
 
@@ -139,8 +140,27 @@ def test_list_resources(tmp_path, builders, fake_proot, capfd):
 
     out = capfd.readouterr().out
     assert "e2e-box: local archive [unknown architecture]" in out
-    assert re.search(r"e2e/listed:1: [0-9.]+ \w*B, 1 layers, complete", out)
+    assert re.search(r"e2e/listed:1: [0-9.]+ \w*B, 1 layer, complete", out)
     assert f"pid {session.pid}: e2e-box [login, detached]" in out
+
+
+def test_list_resources_as_json(tmp_path, builders, fake_proot, capfd):
+    builders.make_container("e2e-json")
+    pd = ProotDistro()
+    pd.build(build_context(tmp_path), tags=["e2e/json:1"])
+    session = pd.start_detached("e2e-json", ["pd-sample-sleep"])
+    try:
+        assert load("list_resources").main(["--json"]) == 0
+    finally:
+        pd.kill_session(session.pid, signal_name="KILL")
+
+    document = json.loads(capfd.readouterr().out)
+    assert [item["name"] for item in document["containers"]] == ["e2e-json"]
+    assert document["images"][0]["reference"] == "e2e/json:1"
+    assert document["images"][0]["complete"] is True
+    assert [item["pid"] for item in document["sessions"]] == [session.pid]
+    assert document["sessions"][0]["detached"] is True
+    assert "search" not in document
 
 
 def test_install_and_run(tmp_path, builders, fake_proot, capfd):

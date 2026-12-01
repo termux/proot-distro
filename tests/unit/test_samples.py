@@ -1,6 +1,7 @@
 import importlib.util
 import inspect
 import io
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,14 +12,19 @@ from proot_distro.api import (
     AlreadyExistsError,
     AuthenticationError,
     BusyError,
+    ContainerInfo,
     CredentialRequest,
     EventKind,
+    ImageInfo,
     NetworkError,
     NotFoundError,
     OperationCancelledError,
     OperationEvent,
     ProotDistro,
     ProotDistroError,
+    SearchHit,
+    SearchResult,
+    SessionInfo,
     SessionStartupTimeoutError,
 )
 
@@ -309,7 +315,8 @@ def test_list_resources_displays_inventory_and_optional_search(monkeypatch, caps
         def list_images(self):
             return (SimpleNamespace(
                 reference="alpine:3.21", identifier="cached-image",
-                complete=True, size_bytes=2048, layer_count=2,
+                complete=True, missing_layers=0, size_bytes=2048,
+                layer_count=2,
             ),)
 
         def list_sessions(self):
@@ -681,7 +688,7 @@ def test_list_resources_strips_escapes_from_recorded_metadata(
         def list_images(self):
             return (SimpleNamespace(
                 reference="img\x1b[31m:1", identifier="abc", complete=True,
-                size_bytes=1, layer_count=1,
+                missing_layers=0, size_bytes=1, layer_count=1,
             ),)
 
         def list_sessions(self):
@@ -1302,3 +1309,88 @@ def test_install_and_run_explains_a_startup_timeout(monkeypatch, capsys):
     assert "start failed: too slow" in err
     assert "longer than 2.5 seconds" in err
     assert "--startup-timeout" in err
+
+
+def _inventory_api(containers=(), images=(), sessions=(), search=None):
+    class Api:
+        def list_containers(self):
+            return tuple(containers)
+
+        def list_images(self):
+            return tuple(images)
+
+        def list_sessions(self):
+            return tuple(sessions)
+
+        def search(self, query, *, limit):
+            return search
+    return Api
+
+
+def _image(**fields):
+    values = dict(
+        identifier="abc", reference="alpine:3.21", repository="library/alpine",
+        architecture="x86_64", image_id="sha256:" + "1" * 64,
+        size_bytes=1024, layer_count=3, missing_layers=0,
+        created=None, cached_at=1.5,
+    )
+    values.update(fields)
+    return ImageInfo(**values)
+
+
+def _session(command):
+    return SessionInfo(
+        pid=42, container="box", kind="login", command=command, user="root",
+        start_time=2.5, isolated=False, minimal=False, detached=True,
+    )
+
+
+def test_list_resources_quotes_session_commands_and_counts_missing_layers(
+    monkeypatch, capsys,
+):
+    module = _load("list_resources")
+    monkeypatch.setattr(module, "ProotDistro", _facade(_inventory_api(
+        images=[_image(layer_count=1), _image(reference="b:1",
+                                              missing_layers=2)],
+        sessions=[_session(("sh", "-c", "echo hi there"))],
+    )))
+
+    assert module.main([]) == 0
+    out = capsys.readouterr().out
+    assert "alpine:3.21: 1.0 KiB, 1 layer, complete" in out
+    assert "b:1: 1.0 KiB, 3 layers, 2 missing" in out
+    assert "pid 42: box [login, detached] sh -c 'echo hi there'" in out
+
+
+def test_list_resources_json_keeps_every_field_and_the_exact_text(
+    monkeypatch, capsys,
+):
+    module = _load("list_resources")
+    container = ContainerInfo("box", HOSTILE, "x86_64", None)
+    session = _session(("sh", "-c", HOSTILE))
+    search = SearchResult("alp", 1, (SearchHit(
+        "library/alpine", HOSTILE, 10, 20, True, False,
+    ),))
+    monkeypatch.setattr(module, "ProotDistro", _facade(_inventory_api(
+        containers=[container], images=[_image(missing_layers=1)],
+        sessions=[session], search=search,
+    )))
+
+    assert module.main(["--json", "--search", "alp"]) == 0
+    out = capsys.readouterr().out
+    # The encoder escapes control and non-ASCII characters: the output is
+    # plain ASCII, and loading it gives the text back exactly.
+    assert out.isascii()
+    for control in ("\x1b", "\x07", "\x9b"):
+        assert control not in out
+    document = json.loads(out)
+    assert document["api_version"] == module.API_VERSION
+    assert document["containers"] == [{
+        "name": "box", "image_reference": HOSTILE, "architecture": "x86_64",
+        "image_id": None,
+    }]
+    assert document["images"][0]["missing_layers"] == 1
+    assert document["images"][0]["complete"] is False
+    assert document["sessions"][0]["command"] == ["sh", "-c", HOSTILE]
+    assert document["search"]["hits"][0]["description"] == HOSTILE
+    assert document["search"]["total"] == 1
