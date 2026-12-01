@@ -8,6 +8,7 @@ replaced: by a script that prints its arguments, or acts on a marker in
 them.
 """
 
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -18,11 +19,12 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 
 import pytest
 
-from proot_distro.api import ProotDistro
+from proot_distro.api import ProotDistro, RuntimeConfig
 from proot_distro.paths import container_rootfs
 
 
@@ -672,3 +674,112 @@ def test_snapshots_guard_keeps_a_successful_command_and_asks_otherwise(
     assert rootfs_file("e2e-guard2", "/etc/state").read_bytes() == (
         b"broken\n"
     )
+
+
+def oci_archive(tmp_path, builders, config=None):
+    archive = tmp_path / "image.oci.tar"
+    builders.make_oci_archive(
+        str(archive), [builders.rootfs_members()],
+        image_ref="e2e/throwaway:1", image_config=config,
+    )
+    return archive
+
+
+def temporary_roots():
+    return sorted(Path(tempfile.gettempdir()).glob("pd-throwaway-*"))
+
+
+def test_throwaway_runs_the_entrypoint_and_leaves_nothing(
+        tmp_path, builders, fake_proot, capfd):
+    archive = oci_archive(tmp_path, builders, {
+        "Entrypoint": ["/bin/echo"], "Cmd": ["default"],
+    })
+
+    assert load("throwaway_container").main([str(archive), "--",
+                                             "e2e-hello"]) == 0
+
+    out = capfd.readouterr().out
+    assert re.search(r"FAKE-PROOT .*/bin/echo e2e-hello", out), out
+    assert temporary_roots() == []
+    # The default storage, shared with the CLI, was never touched.
+    assert container_names() == []
+    assert ProotDistro().list_images() == ()
+
+
+def test_throwaway_uses_a_shell_for_a_plain_archive(
+        tmp_path, builders, fake_proot, capfd):
+    archive = rootfs_archive(tmp_path, builders)
+
+    assert load("throwaway_container").main([str(archive), "--",
+                                             "pd-sample-exit-7"]) == 7
+
+    assert "no image configuration; using a login shell" in (
+        capfd.readouterr().err
+    )
+    assert temporary_roots() == []
+
+
+def test_throwaway_copies_files_in_and_out(
+        tmp_path, builders, fake_proot, capfd):
+    archive = rootfs_archive(tmp_path, builders)
+    source = tmp_path / "data.csv"
+    source.write_text("b\na\n")
+    result = tmp_path / "out" / "data.csv"
+    result.parent.mkdir()
+
+    # The command fails, and the file is still copied out afterwards.
+    status = load("throwaway_container").main([
+        str(archive), "--copy-in", str(source), "/tmp/data.csv",
+        "--copy-out", "/tmp/data.csv", str(result),
+        "--", "pd-sample-exit-7",
+    ])
+
+    assert status == 7
+    assert result.read_text() == "b\na\n"
+    assert temporary_roots() == []
+
+
+def test_throwaway_store_keeps_its_cache_and_sweeps_killed_runs(
+        tmp_path, builders, fake_proot, capfd):
+    archive = oci_archive(tmp_path, builders, {"Cmd": ["/bin/true"]})
+    store = tmp_path / "store"
+    module = load("throwaway_container")
+
+    assert module.main([str(archive), "--store", str(store)]) == 0
+    private = ProotDistro(RuntimeConfig(store / "runtime", store / "cache"))
+    assert private.list_containers() == ()
+    # The layers stay cached for the next run.
+    assert any(path.is_file() for path in (store / "cache").rglob("*"))
+    assert "Removing container" not in capfd.readouterr().err
+
+    # A killed run left one container without a live lease; a live run
+    # holds the lease on another.
+    private.install(archive, name="throwaway-000000dead000")
+    private.install(archive, name="throwaway-00000000a11e")
+    live = store / "leases" / "throwaway-00000000a11e.lock"
+    with open(live, "w") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        assert module.main([str(archive), "--store", str(store)]) == 0
+
+    assert "Removed throwaway-000000dead000, which a killed run left." in (
+        capfd.readouterr().err
+    )
+    assert [c.name for c in private.list_containers()] == [
+        "throwaway-00000000a11e",
+    ]
+    # The default storage, shared with the CLI, was never touched.
+    assert container_names() == []
+
+
+def test_throwaway_context_stops_sessions_before_removing(
+        tmp_path, builders, fake_proot):
+    archive = rootfs_archive(tmp_path, builders)
+    module = load("throwaway_container")
+
+    with module.temporary_container(str(archive)) as (pd, info):
+        session = pd.start_detached(info.name, ["pd-sample-sleep"])
+        assert [s.pid for s in pd.list_sessions()] == [session.pid]
+        root = Path(pd.config.runtime_dir).parent
+
+    assert not root.exists()
+    assert temporary_roots() == []

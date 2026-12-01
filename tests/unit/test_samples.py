@@ -3,7 +3,9 @@ import importlib.util
 import inspect
 import io
 import json
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -2198,3 +2200,156 @@ def test_snapshots_report_an_unusable_store(monkeypatch, tmp_path, capsys):
     err = capsys.readouterr().err
     assert err.startswith("snapshots failed:")
     assert "Traceback" not in err
+
+
+def _throwaway_api(calls, *, image_id="sha256:" + "5" * 64, fail=None,
+                   returncode=0):
+    class Process:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def wait(self):
+            if isinstance(returncode, BaseException):
+                raise returncode
+            return returncode
+
+    class Api:
+        def __init__(self, config, *, event_handler):
+            calls.append(("config", config.runtime_dir, config.cache_dir))
+
+        def install(self, source, *, name, architecture):
+            if fail is not None:
+                raise fail
+            calls.append(("install", source))
+            return ContainerInfo(name, "img:1", "x86_64", image_id)
+
+        def list_containers(self):
+            return ()
+
+        def run(self, container, arguments):
+            calls.append(("run", tuple(arguments)))
+            return Process()
+
+        def start(self, container, arguments):
+            calls.append(("start", tuple(arguments)))
+            return Process()
+
+        def kill_session(self, target, *, signal_name):
+            calls.append(("kill_session", target.startswith("throwaway-")))
+
+        def kill_all_sessions(self, *, signal_name):
+            calls.append(("kill_all_sessions", signal_name))
+
+        def remove_container(self, name):
+            calls.append(("remove", name.startswith("throwaway-")))
+    return Api
+
+
+def _throwaway_roots():
+    return sorted(Path(tempfile.gettempdir()).glob("pd-throwaway-*"))
+
+
+@pytest.mark.parametrize("argv", [
+    ["img", "--copy-in", "./a", "relative/b"],
+    ["img", "--copy-out", "tmp/x", "./x"],
+])
+def test_throwaway_wants_absolute_container_paths(argv):
+    module = _load("throwaway_container")
+
+    with pytest.raises(SystemExit) as exc:
+        module.main(argv)
+
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("argv, image_id, launched", [
+    (["img", "--", "a", "b"], "sha256:" + "5" * 64, ("run", ("a", "b"))),
+    (["img", "--shell"], "sha256:" + "5" * 64, ("start", ())),
+    (["img", "--", "a"], None, ("start", ("a",))),
+])
+def test_throwaway_runs_the_entrypoint_unless_told_or_unable(
+    monkeypatch, capsys, argv, image_id, launched,
+):
+    module = _load("throwaway_container")
+    calls = []
+    monkeypatch.setattr(module, "ProotDistro",
+                        _facade(_throwaway_api(calls, image_id=image_id)))
+
+    assert module.main(argv) == 0
+    assert launched in calls
+    # Private storage: every session in it is this run's to stop.
+    assert calls[-2:] == [("kill_all_sessions", "KILL"), ("remove", True)]
+    assert _throwaway_roots() == []
+    if image_id is None:
+        assert "using a login shell" in capsys.readouterr().err
+
+
+def test_throwaway_with_a_store_stops_only_its_own_sessions(
+    monkeypatch, tmp_path,
+):
+    module = _load("throwaway_container")
+    calls = []
+    monkeypatch.setattr(module, "ProotDistro",
+                        _facade(_throwaway_api(calls)))
+
+    assert module.main(["img", "--store", str(tmp_path)]) == 0
+    assert ("config", str(tmp_path / "runtime"),
+            str(tmp_path / "cache")) in calls
+    assert calls[-2:] == [("kill_session", True), ("remove", True)]
+    assert not any(call[0] == "kill_all_sessions" for call in calls)
+    # The lease is gone with the run.
+    assert list((tmp_path / "leases").iterdir()) == []
+
+
+def test_throwaway_cleans_up_after_a_failed_install(monkeypatch, capsys):
+    module = _load("throwaway_container")
+    calls = []
+    failure = _raw_error(ProotDistroError, HOSTILE, operation="install")
+    monkeypatch.setattr(module, "ProotDistro",
+                        _facade(_throwaway_api(calls, fail=failure)))
+
+    assert module.main(["img"]) == 1
+    _assert_cleaned(capsys.readouterr().err)
+    # Nothing was installed, so nothing is removed; the folder still goes.
+    assert not any(call[0] == "remove" for call in calls)
+    assert _throwaway_roots() == []
+
+
+def test_throwaway_cleans_up_after_ctrl_c(monkeypatch, capsys):
+    module = _load("throwaway_container")
+    calls = []
+    monkeypatch.setattr(module, "ProotDistro", _facade(_throwaway_api(
+        calls, returncode=KeyboardInterrupt(),
+    )))
+
+    assert module.main(["img"]) == 130
+    assert ("remove", True) in calls
+    assert _throwaway_roots() == []
+    assert "Interrupted." in capsys.readouterr().err
+
+
+def test_throwaway_reports_a_folder_it_could_not_delete(
+    monkeypatch, capsys,
+):
+    module = _load("throwaway_container")
+    monkeypatch.setattr(module, "ProotDistro", _facade(_throwaway_api([])))
+    removed = []
+    # module.shutil is the shutil module: patching it patches it here too.
+    really_remove = shutil.rmtree
+
+    def refuse(path):
+        removed.append(path)
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(module.shutil, "rmtree", refuse)
+    try:
+        assert module.main(["img"]) == 0
+        err = capsys.readouterr().err
+        assert f"Could not delete the temporary storage {removed[0]}" in err
+        assert "Delete it by hand." in err
+    finally:
+        for root in removed:
+            really_remove(root)
