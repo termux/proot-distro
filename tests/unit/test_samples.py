@@ -1,4 +1,5 @@
 import importlib.util
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ from proot_distro.api import (
     EventKind,
     OperationCancelledError,
     OperationEvent,
+    ProotDistro,
     ProotDistroError,
 )
 
@@ -24,6 +26,65 @@ def _load(name):
     return module
 
 
+class _Checked:
+    """A fake API object that refuses what the real ProotDistro refuses.
+
+    A fake accepts whatever it was written to accept, so a sample (or a
+    fake) could drift from the API and these tests would not notice.
+    Every attribute a sample uses must exist on ProotDistro, and every
+    call is bound against the real method's signature before the fake
+    runs. tests/integration/test_samples_e2e.py runs the samples against
+    the real thing.
+    """
+
+    def __init__(self, fake):
+        object.__setattr__(self, "_fake", fake)
+
+    def __getattr__(self, name):
+        real = getattr(ProotDistro, name, None)
+        assert real is not None, f"ProotDistro has no attribute {name!r}"
+        value = getattr(self._fake, name)
+        if isinstance(real, property) or not callable(real):
+            return value
+        signature = inspect.signature(real)
+
+        def call(*args, **kwargs):
+            signature.bind(None, *args, **kwargs)
+            return value(*args, **kwargs)
+        return call
+
+
+def _facade(fake_class):
+    """Stand in for the ProotDistro class, checking constructor calls too."""
+    signature = inspect.signature(ProotDistro.__init__)
+
+    def make(*args, **kwargs):
+        signature.bind(None, *args, **kwargs)
+        return _Checked(fake_class(*args, **kwargs))
+    return make
+
+
+def test_fakes_refuse_calls_the_real_api_would_refuse():
+    class FakeApi:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def install(self, *_args, **_kwargs):
+            return "installed"
+
+        def no_such_method(self):
+            pass
+
+    api = _facade(FakeApi)()
+    assert api.install("alpine:3.21", name="box") == "installed"
+    with pytest.raises(TypeError):
+        api.install("alpine:3.21", nmae="box")
+    with pytest.raises(AssertionError):
+        api.no_such_method()
+    with pytest.raises(TypeError):
+        _facade(FakeApi)(event_handlr=print)
+
+
 def test_list_containers_is_a_small_read_only_example(monkeypatch, capsys):
     module = _load("list_containers")
 
@@ -35,7 +96,7 @@ def test_list_containers_is_a_small_read_only_example(monkeypatch, capsys):
                 architecture="arm64",
             ),)
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
 
     assert module.main() == 0
     assert (
@@ -57,7 +118,7 @@ def test_install_container_passes_image_and_name(monkeypatch, capsys):
                 architecture="amd64",
             )
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
 
     assert module.main(["alpine:latest", "demo"]) == 0
     assert calls == [("alpine:latest", "demo")]
@@ -88,7 +149,7 @@ def test_run_command_uses_a_managed_foreground_process(monkeypatch):
             calls.append((container, command))
             return FakeProcess()
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
 
     assert module.main(["demo", "--", "uname", "-a"]) == 0
     assert calls == [
@@ -139,7 +200,7 @@ def test_container_manager_tui_installs_lists_and_removes(monkeypatch):
 
     monkeypatch.setattr(module.curses, "has_colors", lambda: False)
     monkeypatch.setattr(module.curses, "curs_set", lambda value: None)
-    manager = module.ContainerManager(FakeScreen(), FakeApi())
+    manager = module.ContainerManager(FakeScreen(), _Checked(FakeApi()))
     monkeypatch.setattr(manager, "_draw", lambda: None)
     manager._reload_containers()
 
@@ -212,7 +273,7 @@ def test_container_manager_tui_restores_terminal_after_shell(monkeypatch):
     ):
         monkeypatch.setattr(module.curses, name, lambda *args: None)
 
-    manager = module.ContainerManager(FakeScreen(), FakeApi())
+    manager = module.ContainerManager(FakeScreen(), _Checked(FakeApi()))
     manager._reload_containers()
     monkeypatch.setattr(manager, "_draw", lambda: None)
     manager._launch_shell()
@@ -256,7 +317,7 @@ def test_list_resources_displays_inventory_and_optional_search(monkeypatch, caps
                 ),),
             )
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
     assert module.main(["--search", "alpine", "--limit", "3"]) == 0
     output = capsys.readouterr().out
     assert "demo: alpine:3.21 [arm64]" in output
@@ -303,7 +364,7 @@ def test_install_and_run_uses_process_context_and_optional_cleanup(
         def remove_container(self, name):
             calls.append(("remove", name))
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
     assert module.main([
         "image:1", "demo", "--remove", "--command-timeout", "8",
         "--", "uname", "-a",
@@ -329,7 +390,7 @@ def test_stream_archives_hashes_backup_and_restore(monkeypatch, tmp_path, capsys
             restored.append(stream.read())
             return SimpleNamespace(container=SimpleNamespace(name="demo"))
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
     assert module.main(["backup", "demo", str(archive)]) == 0
     assert archive.read_bytes() == b"archive-data"
     backup_output = capsys.readouterr().out
@@ -380,7 +441,7 @@ def test_build_image_wires_events_credentials_config_and_push(
                 manifest_digest="sha256:abc", bytes_uploaded=10,
             )
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
     assert module.main([
         str(tmp_path), "--tag", "registry.example/app:1",
         "--build-arg", "VERSION=1", "--runtime-dir", str(runtime),
@@ -424,7 +485,7 @@ def test_run_command_passes_guest_status_through_on_stderr(
         def start(self, container, command):
             return _process_returning(7)
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
 
     assert module.main(["demo", "false"]) == 7
     captured = capsys.readouterr()
@@ -439,7 +500,7 @@ def test_run_command_maps_signal_death_to_shell_status(monkeypatch):
         def start(self, container, command):
             return _process_returning(-9)
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
 
     assert module.main(["demo", "sleep", "9"]) == 137
 
@@ -460,7 +521,7 @@ def test_samples_report_keyboard_interrupt_without_traceback(
                     raise KeyboardInterrupt
                 return interrupted
 
-        monkeypatch.setattr(module, "ProotDistro", FakeApi)
+        monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
         call = module.main(argv) if argv else module.main()
         assert call == 130, name
     assert "Traceback" not in capsys.readouterr().err
@@ -482,7 +543,7 @@ def test_install_and_run_handles_interrupt_and_cleans_up(
         def remove_container(self, name):
             removed.append(name)
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
 
     assert module.main(["alpine", "box", "--remove"]) == 130
     assert removed == ["box"]
@@ -527,7 +588,7 @@ def test_install_and_run_survives_ctrl_c_during_its_cleanup(
         def remove_container(self, name):
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
 
     assert module.main(["alpine", "box", "--remove"]) == 130
     captured = capsys.readouterr()
@@ -547,7 +608,7 @@ def test_stream_archives_interrupt_removes_partial_backup(
             stream.write(b"partial")
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
 
     assert module.main(["backup", "demo", str(archive)]) == 130
     assert not archive.exists()
@@ -577,7 +638,7 @@ def test_list_resources_strips_terminal_escapes_from_search_hits(
             )
             return SimpleNamespace(total=1, hits=(hit,))
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
 
     assert module.main(["--search", "evil"]) == 0
     output = capsys.readouterr().out
@@ -612,7 +673,7 @@ def test_list_resources_strips_escapes_from_recorded_metadata(
         def list_sessions(self):
             return ()
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
 
     assert module.main([]) == 0
     output = capsys.readouterr().out
@@ -653,7 +714,7 @@ def test_install_and_run_strips_escapes_from_guest_derived_fields(
         def start(self, name, command, **options):
             return FakeProcess()
 
-    monkeypatch.setattr(module, "ProotDistro", FakeApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(FakeApi))
     assert module.main(["image:1", "demo"]) == 0
     output = capsys.readouterr().out
     assert "\x1b" not in output and "\x07" not in output
@@ -723,7 +784,7 @@ def test_tui_draws_every_string_printable_and_within_its_row(monkeypatch):
 
     monkeypatch.setattr(module.curses, "has_colors", lambda: False)
     monkeypatch.setattr(module.curses, "curs_set", lambda value: None)
-    manager = module.ContainerManager(FakeScreen(), FakeApi())
+    manager = module.ContainerManager(FakeScreen(), _Checked(FakeApi()))
     manager._reload_containers()
     manager._handle_event(OperationEvent(
         "install", EventKind.PROGRESS, "\u4e2d\n" * 80,
@@ -807,7 +868,7 @@ def test_tui_cleans_the_name_it_prints_before_a_shell(monkeypatch, capsys):
     for name in ("curs_set", "def_prog_mode", "endwin", "reset_prog_mode",
                  "noecho", "cbreak"):
         monkeypatch.setattr(module.curses, name, lambda *args: None)
-    manager = module.ContainerManager(FakeScreen(), FakeApi())
+    manager = module.ContainerManager(FakeScreen(), _Checked(FakeApi()))
     manager.containers = [SimpleNamespace(name="box\x1b[2J")]
     monkeypatch.setattr(manager, "_draw", lambda: None)
     manager._launch_shell()
@@ -877,7 +938,7 @@ def test_samples_clean_the_error_they_print(
     """Regression: an error's text reached the terminal raw."""
     module = _load(name)
     (tmp_path / "old.tar.gz").write_bytes(b"archive")
-    monkeypatch.setattr(module, "ProotDistro", _FailingApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(_FailingApi))
 
     if argv is None:
         status = module.main()
@@ -899,7 +960,7 @@ def test_samples_clean_errors_raised_while_setting_up(monkeypatch, capsys):
             raise _raw_error(ProotDistroError, HOSTILE,
                              operation="initialize")
 
-        monkeypatch.setattr(module, "ProotDistro", refuse)
+        monkeypatch.setattr(module, "ProotDistro", _facade(refuse))
         assert module.main(argv) in (1, 2), name
         _assert_cleaned(capsys.readouterr().err)
 
@@ -912,7 +973,7 @@ def test_build_image_cleans_a_cancellation_message(monkeypatch, capsys):
             raise _raw_error(OperationCancelledError, HOSTILE,
                              operation="build")
 
-    monkeypatch.setattr(module, "ProotDistro", CancelledApi)
+    monkeypatch.setattr(module, "ProotDistro", _facade(CancelledApi))
 
     assert module.main([".", "--tag", "app:1"]) == 2
     _assert_cleaned(capsys.readouterr().err)
@@ -927,7 +988,7 @@ def test_install_and_run_cleans_an_error_during_cleanup(monkeypatch, capsys):
                 name=name, image_reference=source, architecture=None,
             )
 
-    monkeypatch.setattr(module, "ProotDistro", Api)
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
 
     assert module.main(["alpine", "box", "--remove"]) == 1
     err = capsys.readouterr().err
@@ -968,7 +1029,7 @@ def test_build_image_cleans_event_messages_and_the_pushed_digest(
                 manifest_digest=HOSTILE, bytes_uploaded=10,
             )
 
-    monkeypatch.setattr(module, "ProotDistro", Api)
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
 
     assert module.main([str(tmp_path), "--tag", "app:1", "--push"]) == 0
     out = capsys.readouterr().out
@@ -999,7 +1060,7 @@ def test_samples_clean_recorded_image_metadata(
         def install(self, image, *, name):
             return container
 
-    monkeypatch.setattr(module, "ProotDistro", Api)
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
 
     assert (module.main() if argv is None else module.main(argv)) == 0
     out = capsys.readouterr().out
@@ -1018,7 +1079,7 @@ def test_install_and_run_cleans_the_installed_image_reference(
                 name=name, image_reference=HOSTILE, architecture=None,
             )
 
-    monkeypatch.setattr(module, "ProotDistro", Api)
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
 
     assert module.main(["alpine", "box"]) == 1
     _assert_cleaned(capsys.readouterr().out)
@@ -1043,7 +1104,7 @@ def test_list_resources_cleans_the_command_lines_of_sessions(
                 command=("sh", "-c", HOSTILE),
             ),)
 
-    monkeypatch.setattr(module, "ProotDistro", Api)
+    monkeypatch.setattr(module, "ProotDistro", _facade(Api))
 
     assert module.main([]) == 0
     _assert_cleaned(capsys.readouterr().out)
