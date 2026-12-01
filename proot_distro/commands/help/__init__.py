@@ -29,12 +29,21 @@ from proot_distro.commands.help.pages import HELP_PAGES, TOP_COMMANDS
 from proot_distro.commands.help.render import (
     commands_block,
     footer,
+    options_block,
     paragraph,
     render_page,
     section,
     shell_block,
     term_width,
     usage_line,
+)
+
+
+# Where the overview page's DONATE section sends people. The README's
+# "Donate" section must give the same two; a test keeps them in step.
+_DONATE_OPTIONS = (
+    ("Patreon", "https://patreon.com/SylirreOSS"),
+    ("Bitcoin", "bc1qxuwtc0sfjt43n3sufck6s0gaeand8eaeguajxs"),
 )
 
 
@@ -160,6 +169,19 @@ def command_help(args=None) -> None:
         "https://github.com/termux/proot-distro/issues",
         width,
     )
+
+    section("DONATE")
+    paragraph(
+        "If you enjoy using PRoot-Distro, please consider supporting "
+        "it. Your support keeps the project alive and helps to "
+        "deliver new features and bug fixes.",
+        width,
+    )
+    msg()
+    # The link and the address have no spaces or hyphens, and the
+    # wrapper never breaks a word, so each stays whole on one line for
+    # copying, even when it is wider than a narrow terminal.
+    options_block(_DONATE_OPTIONS, width)
 
     footer(width)
 
