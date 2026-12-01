@@ -1,8 +1,11 @@
 # Tests for proot_distro.helpers.layer_diff — rootfs snapshot/diff and the
 # streaming OCI layer writers (round-tripped through apply_layer).
 
+import io
 import os
 import tarfile
+
+import pytest
 
 from _builders import apply_layer_file, file_map_entry
 from proot_distro.helpers import layer_diff
@@ -142,3 +145,25 @@ def test_l2s_symlink_inlined_as_regular_file(tmp_path):
         member = tf.getmember("app/link")
         assert member.isreg()
         assert tf.extractfile(member).read() == b"L2SDATA"
+
+
+def test_an_interrupted_pack_raises_the_interrupt(tmp_path):
+    """Regression: cleanup closed the gzip stream after its file was gone.
+
+    That close raised "write to closed file", and the ValueError replaced
+    whatever had stopped the pack, so the build showed a traceback, not
+    its own failure. A Ctrl-C was reported the same way.
+    """
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out = str(out_dir / "layer.tar.gz")
+
+    def populate(tf):
+        info = tarfile.TarInfo("f")
+        info.size = 4
+        tf.addfile(info, io.BytesIO(b"data"))
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        layer_diff._pack_stream(out, 4, populate)
+    assert os.listdir(str(out_dir)) == []

@@ -445,26 +445,37 @@ def _pack_stream(out_path, total_uncompressed, populate):
     digest_tee = None
     try:
         with atomic_write(out_path, "wb") as out_fh:
-            digest_tee = _ProgressHashTee(out_fh, digest_h)
-            gz = gzip.GzipFile(fileobj=digest_tee, mode="wb", mtime=0)
-            diff_id_tee = _ProgressHashTee(gz, diff_id_h, on_progress=show)
-            tf = tarfile.open(fileobj=diff_id_tee, mode="w|")
-            populate(tf)
-            tf.close()
-            tf = None
-            gz.close()
-            gz = None
-            out_fh.flush()
-            clear()
-    except BaseException:
+            try:
+                digest_tee = _ProgressHashTee(out_fh, digest_h)
+                gz = gzip.GzipFile(fileobj=digest_tee, mode="wb", mtime=0)
+                diff_id_tee = _ProgressHashTee(
+                    gz, diff_id_h, on_progress=show,
+                )
+                tf = tarfile.open(fileobj=diff_id_tee, mode="w|")
+                populate(tf)
+                tf.close()
+                tf = None
+                gz.close()
+                gz = None
+                out_fh.flush()
+            except BaseException:
+                # Closed here, while out_fh is still open: closing them
+                # flushes into it. This used to run after atomic_write()
+                # had closed out_fh, so gz.close() raised "write to
+                # closed file". That ValueError replaced the error that
+                # stopped the pack (an unreadable file, a full disk, a
+                # Ctrl-C), and the build reported it as a traceback. What
+                # they flush goes to the temporary atomic_write() then
+                # discards.
+                for handle in (tf, gz):
+                    if handle is not None:
+                        try:
+                            handle.close()
+                        except OSError:
+                            pass
+                raise
+    finally:
         clear()
-        for handle in (tf, gz):
-            if handle is not None:
-                try:
-                    handle.close()
-                except OSError:
-                    pass
-        raise
 
     return (
         "sha256:" + digest_h.hexdigest(),
