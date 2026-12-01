@@ -228,8 +228,10 @@ def _apply(pd: ProotDistro, selected: Sequence[ImageInfo],
     print(f"Removed {removed} image(s).")
 
     # remove_image() deleted each image's manifest and those of its layers
-    # no other cached image uses; shared layers stay. orphan=True then
-    # deletes layers that nothing uses for other reasons, such as an
+    # no other cached image uses; shared layers stay. (While another
+    # operation used the cache, those layers were left for the first one
+    # to find it free, and the sweep below takes them too.) orphan=True
+    # then deletes layers that nothing uses for other reasons, such as an
     # interrupted download. clear_cache() with no flag would empty the
     # whole cache.
     cleanups = [("orphan layers", {"orphan": True})]

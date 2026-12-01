@@ -40,7 +40,7 @@ from proot_distro.container_staging import refuse_leftovers
 from proot_distro.paths import container_is_installed
 from proot_distro.progress import clear_bar
 from proot_distro.message import quote_error, quote_path
-from proot_distro.locking import BuildLock, CacheLock
+from proot_distro.locking import CACHE_WRITER_WAIT, BuildLock, CacheLock
 from proot_distro.arch import get_device_cpu_arch, normalize_arch
 from proot_distro.helpers.dockerfile import (
     DockerfileSyntaxError,
@@ -68,6 +68,7 @@ from proot_distro.operation_errors import (
     NotFoundFailure,
     OperationFailure,
 )
+from proot_distro.operations import layer_gc
 from proot_distro.operations.context import OperationContext
 from proot_distro.operations.errors import (
     BuildValidationFailure,
@@ -328,12 +329,13 @@ def build_image(
     with ExitStack() as lock_stack:
         for lock in build_locks:
             lock_stack.enter_context(operation_lock(lock))
-        # Shared, like every cache writer's: the layers a build writes are
-        # referenced by nothing until its image is stored, and the cache
-        # sweep must not take them for orphans meanwhile (locking.py).
-        lock_stack.enter_context(operation_lock(
-            CacheLock(exclusive=False, command="build")))
-        return _run_build(
+        # Shared, like every cache writer's: the layers a build writes,
+        # and the base layers it reuses, are named by nothing until its
+        # image is stored, and nothing may delete them meanwhile
+        # (locking.py).
+        lock_stack.enter_context(operation_lock(CacheLock(
+            exclusive=False, command="build", wait=CACHE_WRITER_WAIT)))
+        result = _run_build(
             build_dir=build_dir,
             instructions=instructions,
             tags=tags,
@@ -350,6 +352,10 @@ def build_image(
             on_built=on_built,
             context=context,
         )
+    # Layers of images removed while this build kept the cache busy: the
+    # image it has stored now names the ones it used (layer_gc).
+    layer_gc.collect_pending(context, command="build")
+    return result
 
 
 def _run_build(

@@ -163,9 +163,13 @@ def test_build_locks_live_in_the_cache():
     )
 
 
-def test_clearing_the_whole_cache_leaves_held_locks_in_place(tmp_path):
-    # Deleting a held lock file lets the next taker make a new one beside
-    # it: two builds of one tag would then run at once.
+def test_clearing_the_whole_cache_waits_for_builds_and_keeps_the_locks(
+        tmp_path):
+    # A full clear deletes every layer a running build uses, so it
+    # refuses while one holds its lock, as the sweeps do. When it runs,
+    # the lock files stay: it holds cache.lock itself, and deleting a lock
+    # file someone holds lets the next taker make a new one beside it --
+    # two commands would then both think they hold it.
     context = tmp_path / "ctx"
     (context / "rootfs").mkdir(parents=True)
     (context / "rootfs" / "f").write_text("f\n")
@@ -175,20 +179,25 @@ def test_clearing_the_whole_cache_leaves_held_locks_in_place(tmp_path):
     holder = BuildLock("held/lock:1", "x86_64", command="build")
     assert holder.acquire()
     try:
-        inode = os.stat(holder.lock_path).st_ino
-
-        result = pd.clear_cache()
-
-        assert os.stat(holder.lock_path).st_ino == inode
-        locking._held_exclusive.discard(holder.lock_path)
-        second = BuildLock("held/lock:1", "x86_64", command="build")
-        assert second.acquire() is False
-        # Lock files are not cache content: none is counted as left.
-        assert result.bytes_after == 0
-        assert pd.list_images() == ()
+        with pytest.raises(BusyError) as exc:
+            pd.clear_cache()
     finally:
-        locking._held_exclusive.add(holder.lock_path)
         holder.release()
+    assert "build" in str(exc.value)
+    (image,) = pd.list_images()
+    assert image.complete
+
+    build_inode = os.stat(holder.lock_path).st_ino
+    cache_lock = CacheLock(exclusive=False).lock_path
+    cache_inode = os.stat(cache_lock).st_ino
+
+    result = pd.clear_cache()
+
+    assert os.stat(holder.lock_path).st_ino == build_inode
+    assert os.stat(cache_lock).st_ino == cache_inode
+    # Lock files are not cache content: none is counted as left.
+    assert result.bytes_after == 0
+    assert pd.list_images() == ()
 
 
 def test_the_sweep_holds_the_cache_while_it_works(monkeypatch, builders):

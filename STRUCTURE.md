@@ -181,9 +181,10 @@ signalling, and descriptor-pinned login/run preparation are migrated.
 | `operations/session_signals.py` | Tracked-session selection, PID-reuse-safe process discovery, signal delivery, escalation, and survivor reporting. |
 | `operations/session_prepare.py` | Shared login/run validation, pinned state access, identity and environment resolution, immutable launch metadata, and scoped descriptor ownership. |
 | `operations/containers.py` | Shared secure container removal and rename implementations. |
-| `operations/images.py` | Cached-image resolution, locking, removal, shared-layer collection, and dependent-container reporting. |
+| `operations/images.py` | Cached-image resolution, locking, removal, and dependent-container reporting. Entries go under the shared cache lock; their layers are recorded pending and handed to `layer_gc`. |
+| `operations/layer_gc.py` | Deletes the layers of removed images only under the exclusive cache lock, never waited for: `schedule()` records them pending (`pending_removal/`, one empty `O_EXCL` file per blob), `collect()` unlinks the plain, unlisted ones when the cache is free (and no older-version command holds a lock), `collect_pending()` lets install, build and push finish earlier removals after releasing their own lock. |
 | `operations/errors.py` | Structured failures carrying image suggestions and ambiguity details. |
-| `operations/cache.py` | Shared full/orphan/build cache cleanup and reclaimed-byte accounting; every mode then sweeps the scratch roots of dead builds. |
+| `operations/cache.py` | Shared full/orphan/build cache cleanup and reclaimed-byte accounting, every mode under the exclusive cache lock; the sweeps finish pending layer removals first, and every mode then sweeps the scratch roots of dead builds. |
 | `operations/__init__.py` | Lazy index of the services and models above: a name imports its submodule when first used. |
 
 ### Commands
@@ -193,8 +194,8 @@ what the command takes (see `locking.py`).
 
 | Command (aliases) | Module | Does | Lock |
 | --- | --- | --- | --- |
-| `install` (`add`, `i`, `in`, `ins`) | `install.py` | Pull a reference, or unpack a local/URL OCI layout or rootfs tarball, into `containers/<name>/`. Writes `manifest.json`. | container, exclusive; cache, shared |
-| `remove` (`rm`) | `remove.py` | Delete a container, or with `--image` a cached image. | container, exclusive; `--image`: build lock, cache shared |
+| `install` (`add`, `i`, `in`, `ins`) | `install.py` | Pull a reference, or unpack a local/URL OCI layout or rootfs tarball, into `containers/<name>/`. Writes `manifest.json`. | container, exclusive; cache, shared (then pending removals) |
+| `remove` (`rm`) | `remove.py` | Delete a container, or with `--image` a cached image. | container, exclusive; `--image`: build lock, cache shared, then cache exclusive (not waited for) to delete layers |
 | `rename` | `rename.py` | Rename a container and rewrite its l2s symlinks. | exclusive |
 | `reset` | `reset.py` | Reinstall from the image recorded in `manifest.json`. | exclusive; cache, shared |
 | `login` (`sh`) | `login/` | Adapt CLI arguments to shared preparation, then start a shell or command. | container, shared |
@@ -205,11 +206,11 @@ what the command takes (see `locking.py`).
 | `restore` | `restore.py` | Recreate a container from a backup. | exclusive |
 | `copy` (`cp`) | `copy.py` | Copy/move between host and containers. | shared on source, exclusive on destination |
 | `sync` | `sync.py` | Mirror a tree (size+mtime or CRC32), optional `--delete`. | same as `copy` |
-| `build` | `build.py` | Orchestrate a Dockerfile build, write outputs. | build lock; cache, shared |
-| `push` | `push.py` | Upload a built image to a registry. | build lock; cache, shared |
+| `build` | `build.py` | Orchestrate a Dockerfile build, write outputs. | build lock; cache, shared (then pending removals) |
+| `push` | `push.py` | Upload a built image to a registry. | build lock; cache, shared (then pending removals) |
 | `ps` | `ps.py` | List live sessions from the session registry. | none |
 | `kill` | `kill.py` | Tear down a session's whole process tree. | none |
-| `clear-cache` (`clear`, `cl`) | `clear_cache.py` | Delete the download cache, or only orphan blobs / the build index. The orphan and build-index sweeps refuse while another command uses the cache, and keep any from starting until they end. | sweeps: cache, exclusive, plus a probe for held locks |
+| `clear-cache` (`clear`, `cl`) | `clear_cache.py` | Delete the download cache, or only orphan blobs / the build index. Every mode refuses while another command uses the cache, and keeps any from starting until it ends. | cache, exclusive, plus a probe for held locks |
 
 Session implementation is split by concern:
 
@@ -259,7 +260,7 @@ Roughly bottom-up. Higher entries import lower ones.
 | `dirfd.py` | `openat(2)`-based file operations: every call takes `(dir_fd, name)` and opens with `O_NOFOLLOW`. Also copy, remove, and tree walks that hold one fd per level. |
 | `statedir.py` | Walks down from a trust root (`RUNTIME_DIR`, `BASE_CACHE_DIR`) one `O_NOFOLLOW` step at a time and returns the descriptor. |
 | `atomic.py` | Temp file created `O_EXCL` off a directory fd, written through its descriptor, renamed into place. |
-| `locking.py` | `flock(2)` locks: `ContainerLock` (shared/exclusive, per name, under `RUNTIME_DIR`), `BuildLock` (per image and arch) and `CacheLock` (the whole download cache: shared by its writers, exclusive for the sweep), both under `BASE_CACHE_DIR`, so they hold across runtime folders that share a cache. Non-blocking. |
+| `locking.py` | `flock(2)` locks: `ContainerLock` (shared/exclusive, per name, under `RUNTIME_DIR`), `BuildLock` (per image and arch) and `CacheLock` (the whole download cache: shared by its writers, exclusive for whatever deletes layer blobs), both under `BASE_CACHE_DIR`, so they hold across runtime folders that share a cache. Non-blocking, except that cache writers retry their shared `CacheLock` for `CACHE_WRITER_WAIT` seconds, so a short collection of removed layers does not refuse them. A shared holder does not overwrite a live holder's line in the lock file, so busy messages name the right command. |
 | `paths.py` | Container layout helpers, `[container:]path` specs, `pin_path()`, overlap checks. |
 | `guestfile.py` | Read a file the way the guest sees it (chroot-style symlink following, capped, FIFO-safe). |
 | `l2s.py` | Rewrite proot link2symlink targets after a rootfs moves. |
@@ -297,6 +298,8 @@ BASE_CACHE_DIR                 Termux: <RUNTIME_DIR>/cache
   oci_layers/<algo>_<hex>      Layer and config blobs, named by digest
   oci_manifests/<key>.json     One entry per (reference, arch)
   build_cache_index.json       Recipe hash -> cached layer digests
+  pending_removal/<blob>       Layers of removed images waiting for the
+                               cache to be free (see layer_gc.py)
   locks/cache.lock             Cache lock (kept by a full clear-cache)
   locks/build/<key>.lock       Build locks
 ```

@@ -52,12 +52,13 @@ from proot_distro.operation_errors import (
     NotFoundFailure,
     OperationFailure,
 )
+from proot_distro.operations import layer_gc
 from proot_distro.operations.context import OperationContext
 from proot_distro.operations.errors import InstallValidationFailure
 from proot_distro.operations.locks import operation_lock
 from proot_distro.operations.models import ContainerInstallation
 from proot_distro.progress import clear_bar
-from proot_distro.locking import CacheLock, ContainerLock
+from proot_distro.locking import CACHE_WRITER_WAIT, CacheLock, ContainerLock
 from proot_distro.arch import get_device_cpu_arch, normalize_arch
 from proot_distro.names import NAME_RULE_HINT, is_valid_name
 from proot_distro.paths import container_is_installed
@@ -217,14 +218,18 @@ def install_container(
     lock = ContainerLock(install_name, exclusive=True, command="install")
     # The cache lock shared, as every command that writes to the cache
     # holds it: installs run side by side, in this runtime directory or
-    # any other one using the same cache, and the cache sweep waits for
-    # all of them (locking.py).
-    with operation_lock(lock), operation_lock(
-            CacheLock(exclusive=False, command="install")):
-        return _run_install(
+    # any other one using the same cache, and nothing deletes a layer
+    # until all of them are done (locking.py).
+    with operation_lock(lock), operation_lock(CacheLock(
+            exclusive=False, command="install", wait=CACHE_WRITER_WAIT)):
+        result = _run_install(
             install_name, image_ref, local_path, url, dist_arch,
             allow_insecure, context, replace=replace,
         )
+    # Layers of images removed while the cache was busy, perhaps by this
+    # very install's pull (operations/layer_gc.py).
+    layer_gc.collect_pending(context, command="install")
+    return result
 
 
 def _resolve_install_name(image_ref, local_path, url, custom_container_name):

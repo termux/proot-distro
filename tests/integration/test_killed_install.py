@@ -24,6 +24,7 @@ import pytest
 import _builders as builders
 from proot_distro.constants import CONTAINERS_DIR
 from proot_distro.container_staging import reclaim_staging
+from proot_distro.operation_errors import BusyFailure
 from proot_distro.operations.backup import backup_container
 from proot_distro.operations.cache import clear_cache
 from proot_distro.operations.containers import remove_container
@@ -166,12 +167,15 @@ def test_clear_cache_sweeps_what_a_killed_restore_left(tmp_path):
 
 def test_a_running_install_keeps_its_staging_directory(tmp_path):
     # Alive and holding the lock: no sweep takes what it is building.
+    # clear-cache does not even start while an install uses the cache.
     helper = _start("install", _archive(tmp_path / "rootfs.tar"), "alive")
     try:
         [staged] = _staged()
         assert reclaim_staging() == 0
-        clear_cache()
+        with pytest.raises(BusyFailure):
+            clear_cache()
         assert _staged() == [staged]
     finally:
         _kill(helper)
     assert reclaim_staging() == 1
+

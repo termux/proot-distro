@@ -125,6 +125,9 @@ LEGACY_ROOTFS_DIR = os.path.join(RUNTIME_DIR, "installed-rootfs")
 # Layer and manifest caches (subdirectories of the base cache).
 LAYER_CACHE_DIR = os.path.join(BASE_CACHE_DIR, "oci_layers")
 MANIFEST_CACHE_DIR = os.path.join(BASE_CACHE_DIR, "oci_manifests")
+# Layers of removed images waiting for the cache to be free, one empty
+# file per blob, named as the blob is (see operations/layer_gc.py).
+PENDING_REMOVAL_DIR = os.path.join(BASE_CACHE_DIR, "pending_removal")
 
 # ---------------------------------------------------------------------------
 # Defaults

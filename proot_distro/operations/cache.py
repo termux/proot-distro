@@ -21,9 +21,10 @@
 # Architecture: Shared cache-cleanup service with three deletion targets.
 #
 #   default        — the entire download cache directory contents, but
-#                    for the cache's own lock directory (locks/): a lock
-#                    file deleted while a build holds it lets the next
-#                    build make a new one beside it and run concurrently.
+#                    for the cache's own lock directory (locks/): this
+#                    command holds cache.lock while it works, and a lock
+#                    file deleted while someone holds it lets the next
+#                    taker make a new one beside it and run concurrently.
 #                    Failures on individual entries are reported but do
 #                    not abort the operation, so partial caches are
 #                    still cleaned as much as possible.
@@ -54,16 +55,25 @@
 # every layer of an image the build produced; what goes is the build's
 # private bookkeeping and the intermediates no image kept.
 #
+# Every mode holds the cache's CacheLock exclusively for its whole run,
+# which every install, build, push and image removal holds shared
+# (locking.py): it refuses to run while another command is using the
+# cache, and keeps any from starting until it is done. The full clear
+# took no lock once, and deleted the layers a running build was using
+# and would name in the image it stores last of all, leaving that image
+# without them. The sweeps also finish the removals `remove --image`
+# had to put off (operations/layer_gc.py), since they hold the lock
+# those wait for; the full clear deletes the records with the rest.
+#
 # Two properties make the sweep safe to advertise as "only garbage":
 #
-#   - it refuses to run while another command is using the cache, and
-#     keeps any from starting until it is done: it holds the cache's
-#     CacheLock exclusively, which every install, build, push and image
-#     removal holds shared (locking.py). A build in progress has written
-#     its COPY/ADD layers into the cache but records them nowhere until
-#     the final manifest is stored, and an install from an OCI archive
-#     caches layers no manifest ever names, so from the outside they are
-#     indistinguishable from orphans. Under --build-cache the same
+#   - the lock above, so no build or install is running in this
+#     runtime directory or another sharing the cache. A build in
+#     progress has written its COPY/ADD layers into the cache but
+#     records them nowhere until the final manifest is stored, and an
+#     install from an OCI archive caches layers no manifest ever names,
+#     so from the outside they are indistinguishable from orphans.
+#     Under --build-cache the same
 #     refusal covers a sharper case: the steps that build has already
 #     recorded name blobs the finished image will list, and dropping the
 #     index unpins them mid-flight. The lock lives in the cache, so it
@@ -100,6 +110,7 @@ from proot_distro.message import quote_error, quote_path
 from proot_distro.operation_errors import (
     BusyFailure, IntegrityFailure, OperationFailure,
 )
+from proot_distro.operations import layer_gc
 from proot_distro.operations.context import OperationContext
 from proot_distro.operations.models import CacheCleanup
 from proot_distro.progress import fmt_size
@@ -310,7 +321,28 @@ def _clear_cache_dir(mode, orphan, build_cache, context) -> CacheCleanup:
         # rather than conflicting with it.
         before, after = _sweep_layers(drop_build_index, context)
         return CacheCleanup(mode, before, after)
+    # The lock lives in the cache root, so a root an interrupted write
+    # (or a guest) left sealed is relaxed first: emptying one is what the
+    # full clear is for. Only u+rwx is added, and only to that directory.
+    _unseal_cache_root()
+    return _exclusively(
+        "A build or install in progress needs files this would delete",
+        lambda: _clear_everything(mode, context),
+    )
 
+
+def _unseal_cache_root() -> None:
+    """Relax BASE_CACHE_DIR when it cannot be entered; otherwise nothing."""
+    try:
+        os.close(statedir.open_state_dir(BASE_CACHE_DIR))
+    except PermissionError:
+        _relax_cache_root()
+    except OSError:
+        pass                        # reported by the clear itself
+
+
+def _clear_everything(mode, context) -> CacheCleanup:
+    """The full clear, with the cache lock held exclusively."""
     before = _cache_size()
 
     # Everything below the cache root is addressed as (dir_fd, name) from
@@ -529,6 +561,18 @@ def _sweep_layers(
         "A build or install in progress writes layers that nothing "
         "references yet, so they cannot be told apart from orphans"
     )
+    return _exclusively(
+        why, lambda: _sweep_locked(drop_build_index, context),
+    )
+
+
+def _exclusively(why: str, work):
+    """Run *work* with the cache to this command alone, or refuse.
+
+    The cache lock exclusively, never waited for, and on top of it no
+    exclusive lock held by a command of a version that does not take the
+    cache lock (busy_locks). *why* says what running anyway would break.
+    """
     lock = CacheLock(exclusive=True, command="clear-cache")
     if not lock.acquire():
         detail = lock.blocked_detail()
@@ -543,22 +587,19 @@ def _sweep_layers(
             f"finished."
         )
     try:
-        return _sweep_locked(drop_build_index, context, why)
+        _refuse_older_commands(why)
+        return work()
     finally:
         lock.release()
 
 
-def _sweep_locked(
-    drop_build_index: bool, context: OperationContext, why: str,
-) -> tuple:
-    """_sweep_layers' work, with the cache lock held exclusively."""
-    mode = "build_cache" if drop_build_index else "orphan"
-
+def _refuse_older_commands(why: str) -> None:
+    """Refuse while busy_locks() sees a command holding an exclusive lock."""
     try:
         busy = busy_locks()
     except LockStateUnknown as exc:
-        # An empty answer is what lets this sweep delete; one that could
-        # not be read is not an empty answer. The lock tree is
+        # An empty answer is what lets this command delete; one that
+        # could not be read is not an empty answer. The lock tree is
         # guest-writable on Termux, so a container can make a build look
         # like no build at all with one chmod.
         raise BusyFailure(
@@ -573,6 +614,13 @@ def _sweep_locked(
             f"{why}; try again once it has finished."
         )
 
+
+def _sweep_locked(
+    drop_build_index: bool, context: OperationContext,
+) -> tuple:
+    """_sweep_layers' work, with the cache lock held exclusively."""
+    mode = "build_cache" if drop_build_index else "orphan"
+
     # Computed before anything is deleted, so a reference source that
     # cannot be read leaves the cache exactly as it was.
     keep = _referenced_blob_names(with_build_index=not drop_build_index)
@@ -581,6 +629,13 @@ def _sweep_locked(
     index_removed, reclaimed = False, 0
     if drop_build_index:
         index_removed, reclaimed = _drop_build_index(context, mode)
+
+    # Removals that found the cache busy are finished first, by their
+    # own rule (operations/layer_gc.py): the lock this sweep holds is
+    # the one they were waiting for.
+    layer_gc.announce(context, layer_gc.collect_locked(
+        context, errors="warning",
+    ))
 
     layer_fd = _open_layer_cache()
     try:

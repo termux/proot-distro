@@ -1143,6 +1143,12 @@ Removal deletes the manifest entry plus every layer blob no remaining
 cached image still references — layers shared with another image stay.
 The space freed is reported in human-readable units.
 
+If another command is using the cache at that moment (a `build`, an
+`install`, a `push`), the image is still removed right away, but its
+layers stay on disk until that command ends. A running build may need
+them. The command tells you so, and the first command that finds the
+cache free deletes them.
+
 Installed containers are **not** affected: their filesystem is an
 independent copy, so they keep working. Only
 [`reset`](#reset--reinstall-a-container-from-scratch) needs the image
@@ -1466,6 +1472,14 @@ manifests (`oci_manifests/`), and the build cache index
 files (`locks/`) stay. Disk space freed is reported after the operation
 in human-readable units.
 
+`clear-cache` refuses to run while another `proot-distro` command is
+using the cache (a build, an install, a push or an image removal) or
+changing a container (a restore, a rename, a copy into it). This
+includes commands that use another data folder sharing this cache.
+Nothing is deleted then; run it again once they have finished. A command
+started while `clear-cache` runs waits a few seconds, then reports the
+cache busy.
+
 | Option | Description |
 |---|---|
 | `--orphan` | Remove only unreferenced layer blobs; keep the rest of the cache. |
@@ -1527,13 +1541,16 @@ copy that holds no layers, the same reasoning
 
 Two things make the sweep safe rather than merely convenient. It
 **refuses to run** while another `proot-distro` command is using the
-cache — a build, an install, a push or an image removal, also one that
-works with another data folder sharing this cache — and none of them can
-start until the sweep is done. A build in progress has layers on disk
-that nothing references yet, and from the outside those are
-indistinguishable from orphans. And a manifest entry or a build index it **cannot parse**
-aborts the sweep with nothing deleted, because an unreadable reference
-is not an absent one.
+cache (see above), and none of them can start until the sweep is done.
+A build in progress has layers on disk that nothing references yet, and
+from the outside those are indistinguishable from orphans. And a
+manifest entry or a build index it **cannot parse** aborts the sweep
+with nothing deleted, because an unreadable reference is not an absent
+one.
+
+The sweep also deletes layers that
+[`remove --image`](#remove--delete-a-container) had to leave because
+the cache was busy, even when the build cache still points at them.
 
 **Build cache**
 
@@ -1700,7 +1717,8 @@ other.
 | `$BASE_CACHE_DIR/oci_manifests/` | Cached resolved single-arch manifests (registry pulls **and** `build -t` tags), each recording the image reference and architecture it was cached for — this is what `list --image` inventories |
 | `$BASE_CACHE_DIR/build_cache_index.json` | `build` cache index: recipe-hash → layer-digest |
 | `$BASE_CACHE_DIR/locks/build/<sha256-prefix>.lock` | Lock keyed on `(image_ref, arch)` for `build`, `push` and `remove --image` |
-| `$BASE_CACHE_DIR/locks/cache.lock` | Lock on the whole cache: shared by `install`, `reset`, `build`, `push` and `remove --image`, exclusive for `clear-cache --orphan` and `--build-cache` |
+| `$BASE_CACHE_DIR/pending_removal/<blob>` | Empty marker for a layer of an image `remove --image` removed while the cache was busy; the layer is deleted by the first command that finds the cache free |
+| `$BASE_CACHE_DIR/locks/cache.lock` | Lock on the whole cache: shared by `install`, `reset`, `build`, `push` and `remove --image`, exclusive for `clear-cache` and whenever layers of removed images are deleted |
 | `installed-rootfs/<name>/` | **Legacy** layout; auto-migrated by `login`. |
 
 ---

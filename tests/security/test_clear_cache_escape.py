@@ -140,7 +140,8 @@ def test_sealed_cache_root_is_still_emptied():
         command_clear_cache(_args())
     finally:
         os.chmod(BASE_CACHE_DIR, 0o700)
-    assert os.listdir(BASE_CACHE_DIR) == []
+    # Only the lock the clear itself took is left (locks/ is kept).
+    assert os.listdir(BASE_CACHE_DIR) == ["locks"]
 
 
 # --- the cache root itself -------------------------------------------------
@@ -202,7 +203,8 @@ def test_a_real_cache_root_still_works(cache_inside_a_root):
     with open(os.path.join(LAYER_CACHE_DIR, "sha256_real"), "wb") as fh:
         fh.write(b"y" * 10)
     command_clear_cache(_args())
-    assert os.listdir(BASE_CACHE_DIR) == []
+    # Only the lock the clear itself took is left (locks/ is kept).
+    assert os.listdir(BASE_CACHE_DIR) == ["locks"]
 
 
 def test_missing_cache_root_reports_empty(cache_inside_a_root, capsys):

@@ -565,8 +565,10 @@ tests = ProotDistro(RuntimeConfig("./test-state", shared))
 
 The locks that protect a cache live in the cache folder, so commands that
 use different configurations still see each other's work. For example,
-`clear_cache(orphan=True)` raises `BusyError` while a build or an install
-runs for any configuration that shares its cache.
+`clear_cache()` raises `BusyError` while a build or an install runs for
+any configuration that shares its cache. `remove_image()` does not wait
+for them: it removes the image at once and leaves its layers until the
+cache is free, and the first operation that finds it free deletes them.
 
 ## Errors
 

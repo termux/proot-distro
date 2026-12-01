@@ -44,7 +44,7 @@ import urllib.error
 import urllib.parse
 
 from proot_distro.arch import get_device_cpu_arch, normalize_arch
-from proot_distro.locking import BuildLock, CacheLock
+from proot_distro.locking import CACHE_WRITER_WAIT, BuildLock, CacheLock
 from proot_distro.operation_errors import IntegrityFailure
 from proot_distro.message import (
     log_info, quote_error, quote_path,
@@ -77,6 +77,7 @@ from proot_distro.helpers.docker.transport import (
     same_auth_origin,
     _ua,
 )
+from proot_distro.operations import layer_gc
 from proot_distro.operations.context import OperationContext
 from proot_distro.operations.errors import (
     ImageNotFoundFailure, PushValidationFailure,
@@ -144,8 +145,8 @@ def push_image(
 
     lock = BuildLock(image_ref, target_arch, command="push")
     # The cache lock shared: the blobs being uploaded must stay put.
-    with operation_lock(lock), operation_lock(
-            CacheLock(exclusive=False, command="push")):
+    with operation_lock(lock), operation_lock(CacheLock(
+            exclusive=False, command="push", wait=CACHE_WRITER_WAIT)):
         record = image_cache_entry(image_ref, target_arch)
         if record is None:
             raise ImageNotFoundFailure(image_ref, target_arch)
@@ -179,6 +180,8 @@ def push_image(
     context.info(
         "Push complete.", phase="push", resource=image_ref,
     )
+    # Layers of images removed while this push kept the cache busy.
+    layer_gc.collect_pending(context, command="push")
     return ImagePush(
         image=image,
         registry=result_registry,

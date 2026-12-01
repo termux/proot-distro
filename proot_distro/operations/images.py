@@ -18,27 +18,35 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
 
-"""Shared cached-image removal operation."""
+"""Shared cached-image removal operation.
+
+An image is its manifest-cache entries plus the layer blobs they list.
+The entries go at once, under the cache lock held shared like any
+writer's; the blobs only once nothing else is using the cache, because
+a build running meanwhile may name them in the image it is about to
+store (operations/layer_gc.py). When the cache is busy, the blobs stay
+recorded as pending and the first command to find it free deletes them.
+"""
 
 import os
 from contextlib import ExitStack
 
 from proot_distro import dirfd
+from proot_distro.constants import PROGRAM_NAME
 from proot_distro.helpers.docker import (
     ARCH_TO_DOCKER,
     canonical_ref,
     image_cache_entry,
     iter_cached_images,
-    layer_cache_name,
-    layer_cache_path,
     open_layer_cache_dir,
     open_manifest_cache_dir,
     parse_image_ref,
     with_explicit_tag,
 )
-from proot_distro.locking import BuildLock, CacheLock
+from proot_distro.locking import CACHE_WRITER_WAIT, BuildLock, CacheLock
 from proot_distro.message import quote_error, quote_path
 from proot_distro.operation_errors import OperationFailure
+from proot_distro.operations import layer_gc
 from proot_distro.operations.context import OperationContext
 from proot_distro.operations.errors import (
     AmbiguousImageFailure,
@@ -94,11 +102,22 @@ def remove_image(
     with ExitStack() as locks:
         for lock in _image_locks(identifier, targets):
             locks.enter_context(operation_lock(lock))
-        # Shared: removal deletes blobs too, and a cache sweep working out
-        # what is referenced must not run while it does (locking.py).
-        locks.enter_context(operation_lock(
-            CacheLock(exclusive=False, command="remove")))
-        reclaimed, dependents = _delete_images(targets, context)
+        # Shared, as every writer holds it. The entries go under it; the
+        # layers wait for the lock exclusively, below (layer_gc).
+        locks.enter_context(operation_lock(CacheLock(
+            exclusive=False, command="remove", wait=CACHE_WRITER_WAIT)))
+        failed, reclaimed, digests, recorded = _delete_entries(
+            targets, context
+        )
+    collection = layer_gc.collect(
+        context, command="remove", names=layer_gc.layer_names(digests),
+    )
+    reclaimed += collection.reclaimed
+    failed = failed or collection.failed
+    if not collection.ran:
+        _report_deferred(digests, recorded, collection.reason, targets,
+                         context)
+    dependents = _finish(targets, failed, reclaimed, context)
     return ImageRemoval(removed, reclaimed, tuple(dependents))
 
 
@@ -147,7 +166,15 @@ def _image_locks(identifier: str, targets: list) -> list:
     return [locks[path] for path in sorted(locks)]
 
 
-def _delete_images(targets, context):
+def _delete_entries(targets, context):
+    """Unlink the targets' manifest entries; record their layers pending.
+
+    Returns (failed, bytes reclaimed, every layer digest the targets
+    list, whether all of those were recorded). The layer cache is
+    checked first all the same: one that cannot be walked -- a planted
+    `oci_layers` symlink -- stops the removal with the image intact,
+    rather than leaving an image half removed.
+    """
     for record in targets:
         context.info(
             f"Removing image '{_display(record)}' ({_arch(record)})...",
@@ -162,23 +189,70 @@ def _delete_images(targets, context):
         ) from exc
     try:
         try:
-            layer_fd = open_layer_cache_dir()
+            os.close(open_layer_cache_dir())
         except FileNotFoundError:
-            layer_fd = None
+            pass
         except OSError as exc:
             raise OperationFailure(
                 f"cannot read the layer cache: {quote_error(exc)}"
             ) from exc
-        try:
-            failed, reclaimed = _unlink_targets(
-                manifest_fd, layer_fd, targets, context
-            )
-        finally:
-            if layer_fd is not None:
-                os.close(layer_fd)
+        failed, reclaimed = _unlink_targets(manifest_fd, targets, context)
     finally:
         os.close(manifest_fd)
 
+    digests = set()
+    for record in targets:
+        digests.update(layer["digest"] for layer in record["layers"])
+    return failed, reclaimed, digests, layer_gc.schedule(digests)
+
+
+def _unlink_targets(manifest_fd, targets, context):
+    failed = False
+    reclaimed = 0
+    for record in targets:
+        path = record["path"]
+        size = _entry_size(manifest_fd, record["name"])
+        try:
+            os.unlink(record["name"], dir_fd=manifest_fd)
+        except OSError as exc:
+            context.error(
+                f"Cannot remove '{quote_path(path)}': {quote_error(exc)}",
+                phase="remove-image", resource=_resource(record),
+            )
+            failed = True
+            continue
+        reclaimed += size
+        if context.verbose:
+            context.info(
+                f"Removed: '{quote_path(path)}'",
+                phase="remove-image", resource=_resource(record),
+            )
+    return failed, reclaimed
+
+
+def _report_deferred(digests, recorded, reason, targets, context):
+    """Say which layers stay, why, and what will delete them."""
+    count, size = layer_gc.unlisted(digests)
+    if not count:
+        return
+    what = f"{count} layer(s) ({fmt_size(size)})"
+    if recorded:
+        context.info(
+            f"{what} stay on disk for now: {reason}. The first "
+            f"{PROGRAM_NAME} command to find the cache free deletes them.",
+            phase="remove-image", resource=_resource(targets[0]),
+        )
+    else:
+        context.warning(
+            f"{what} stay on disk: {reason}, and they could not be marked "
+            f"for removal later. Run '{PROGRAM_NAME} clear-cache --orphan' "
+            f"once nothing is using the cache.",
+            phase="remove-image", resource=_resource(targets[0]),
+        )
+
+
+def _finish(targets, failed, reclaimed, context):
+    """Report dependents and the outcome; return the dependents."""
     dependents = _containers_from_images(targets)
     if dependents:
         names = ", ".join(f"'{name}'" for name in dependents)
@@ -204,68 +278,7 @@ def _delete_images(targets, context):
         f"Reclaimed {fmt_size(reclaimed)} of disk space.",
         phase="remove-image", resource=_resource(targets[0]),
     )
-    return reclaimed, dependents
-
-
-def _unlink_targets(manifest_fd, layer_fd, targets, context):
-    failed = False
-    reclaimed = 0
-    for record in targets:
-        path = record["path"]
-        size = _entry_size(manifest_fd, record["name"])
-        try:
-            os.unlink(record["name"], dir_fd=manifest_fd)
-        except OSError as exc:
-            context.error(
-                f"Cannot remove '{quote_path(path)}': {quote_error(exc)}",
-                phase="remove-image", resource=_resource(record),
-            )
-            failed = True
-            continue
-        reclaimed += size
-        if context.verbose:
-            context.info(
-                f"Removed: '{quote_path(path)}'",
-                phase="remove-image", resource=_resource(record),
-            )
-
-    keep = set()
-    for record in iter_cached_images():
-        keep.update(layer["digest"] for layer in record["layers"])
-
-    dropped = set()
-    for record in targets:
-        for layer in record["layers"]:
-            digest = layer["digest"]
-            if digest in keep or digest in dropped:
-                continue
-            dropped.add(digest)
-            try:
-                name = layer_cache_name(digest)
-            except RuntimeError:
-                continue
-            if layer_fd is None:
-                continue
-            path = layer_cache_path(digest)
-            size = _entry_size(layer_fd, name)
-            try:
-                os.unlink(name, dir_fd=layer_fd)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                context.error(
-                    f"Cannot remove '{quote_path(path)}': {quote_error(exc)}",
-                    phase="remove-image", resource=digest,
-                )
-                failed = True
-                continue
-            reclaimed += size
-            if context.verbose:
-                context.info(
-                    f"Removed: '{quote_path(path)}'",
-                    phase="remove-image", resource=digest,
-                )
-    return failed, reclaimed
+    return dependents
 
 
 def _containers_from_images(targets):

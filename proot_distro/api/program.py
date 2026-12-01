@@ -1813,7 +1813,7 @@ class ProotDistro:
             NetworkError: The registry or URL could not be reached.
             IntegrityError: Downloaded or archived content failed validation.
             BusyError: The container name is locked by another operation,
-                or the cache is being cleaned (``clear_cache`` with a flag).
+                or the cache is being cleaned (``clear_cache``).
             OperationCancelledError: Cancelled before completion.
             OperationError: Any other failure.
         """
@@ -2277,7 +2277,7 @@ class ProotDistro:
             IntegrityError: A base image, or the image ``install_as``
                 installs, failed validation.
             BusyError: The image is locked by another operation, or the
-                cache is being cleaned (``clear_cache`` with a flag).
+                cache is being cleaned (``clear_cache``).
             OperationCancelledError: Cancelled before completion.
             OperationError: Any other failure.
         """
@@ -2457,7 +2457,7 @@ class ProotDistro:
             AuthenticationError: The registry refused the credentials.
             NetworkError: The registry could not be reached.
             BusyError: The image is locked by another operation, or the
-                cache is being cleaned (``clear_cache`` with a flag).
+                cache is being cleaned (``clear_cache``).
             IntegrityError: The cached image is damaged, or the registry
                 answered the upload with a digest that is not the
                 manifest's.
@@ -2523,11 +2523,16 @@ class ProotDistro:
     ) -> ImageRemovalResult:
         """Remove cached image variants addressed by reference or image ID.
 
+        The image entries go at once. Layers that no other cached image
+        uses go with them when nothing else is using the cache; otherwise
+        they stay until the first operation that finds it free, because
+        a build running meanwhile may still need them.
+
         Raises:
             InvalidArgumentError: An argument is malformed.
             NotFoundError: No cached image matches.
             BusyError: The image is locked by another operation, or the
-                cache is being cleaned (``clear_cache`` with a flag).
+                cache is being cleaned (``clear_cache``).
             OperationCancelledError: Cancelled before completion.
             OperationError: Any other failure.
         """
@@ -2586,9 +2591,10 @@ class ProotDistro:
 
         Raises:
             InvalidArgumentError: A flag is not a boolean.
-            BusyError: With ``orphan`` or ``build_cache``, a build, install,
-                push or image removal is using the cache, for this storage
-                or another one sharing its cache folder; nothing was deleted.
+            BusyError: A build, install, push or image removal is using
+                the cache, for this storage or another one sharing its
+                cache folder, or another operation is changing a
+                container; nothing was deleted.
             OperationCancelledError: Cancelled before completion.
             OperationError: Any other failure.
         """
