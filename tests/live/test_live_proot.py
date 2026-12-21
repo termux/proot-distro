@@ -213,3 +213,185 @@ def test_live_killed_build_process_takes_its_step_down():
             build.wait()
         build.stdout.close()
         _kill_all(list(tracees))
+
+
+# --- a guest's command is never read as proot's own option ------------------
+# The offline versions (tests/security/test_proot_option_injection.py)
+# record a stand-in's argv; these aim the attempts at the real binary,
+# with a static busybox as the guest and a host directory outside every
+# rootfs as the target. Each attempt is paired with a control proving
+# the same setup does run guest code, so a refusal cannot pass for an
+# environment where nothing runs at all.
+
+def _static_elf(path):
+    """True when *path* is an ELF file with no program interpreter.
+
+    The guest rootfs below holds busybox and nothing else, so a busybox
+    linked against a libc would not start in it, and the controls would
+    fail for a reason that has nothing to do with what is tested.
+    """
+    import struct
+
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(1 << 16)
+    except OSError:
+        return False
+    if len(data) < 0x40 or data[:4] != b"\x7fELF":
+        return False
+    order = "<" if data[5] == 1 else ">"
+    if data[4] == 2:
+        (phoff,) = struct.unpack_from(order + "Q", data, 0x20)
+        phentsize, phnum = struct.unpack_from(order + "HH", data, 0x36)
+    else:
+        (phoff,) = struct.unpack_from(order + "I", data, 0x1C)
+        phentsize, phnum = struct.unpack_from(order + "HH", data, 0x2A)
+    for index in range(phnum):
+        offset = phoff + index * phentsize
+        if offset + 4 > len(data):
+            return False
+        (p_type,) = struct.unpack_from(order + "I", data, offset)
+        if p_type == 3:  # PT_INTERP
+            return False
+    return True
+
+
+_BUSYBOX = shutil.which("busybox")
+_STATIC_BUSYBOX = _BUSYBOX is not None and _static_elf(_BUSYBOX)
+_APPLETS = ("sh", "cat", "echo", "id", "true", "ls")
+
+
+def _busybox_context(tmp_path):
+    """A build context holding rootfs.tar: busybox and an /etc/passwd."""
+    import tarfile
+
+    root = tmp_path / "busybox-rootfs"
+    (root / "bin").mkdir(parents=True)
+    (root / "etc").mkdir()
+    (root / "root").mkdir()
+    shutil.copy(_BUSYBOX, root / "bin" / "busybox")
+    for applet in _APPLETS:
+        os.symlink("busybox", root / "bin" / applet)
+    (root / "etc" / "passwd").write_text("root:x:0:0:root:/root:/bin/sh\n")
+    (root / "etc" / "group").write_text("root:x:0:\n")
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+
+    def _as_root(info):
+        info.uid = info.gid = 0
+        info.uname = info.gname = "root"
+        return info
+
+    with tarfile.open(ctx / "rootfs.tar", "w") as tar:
+        tar.add(str(root), arcname=".", filter=_as_root)
+    return ctx
+
+
+def _build_live(ctx, dockerfile, tag):
+    from proot_distro.commands.build import command_build
+
+    (ctx / "Dockerfile").write_text(dockerfile)
+    try:
+        command_build(SimpleNamespace(
+            path=str(ctx), dockerfile=None, tags=[tag], build_args=[],
+            override_arch=None, target_stage=None, emulator=None,
+            outputs=[], install_as=None, no_cache=True, verbose=False,
+            quiet=True,
+        ))
+    except SystemExit as exc:
+        return exc.code
+    return 0
+
+
+def _cli_live(*argv):
+    """Run the CLI in a child (login/run exec proot); return the result."""
+    import proot_distro
+
+    package_parent = os.path.dirname(os.path.dirname(proot_distro.__file__))
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from proot_distro.cli import main; "
+        "sys.argv = ['proot-distro'] + sys.argv[2:]; main()"
+    )
+    return subprocess.run(
+        [sys.executable, "-I", "-c", code, package_parent, *argv],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        env=os.environ.copy(), timeout=120,
+    )
+
+
+@pytest.mark.skipif(shutil.which("proot") is None, reason="proot not installed")
+@pytest.mark.skipif(not _STATIC_BUSYBOX,
+                    reason="needs a statically linked busybox")
+def test_live_guest_command_cannot_become_a_proot_option(tmp_path):
+    host = tmp_path / "host"
+    host.mkdir()
+    (host / "secret.txt").write_text("HOST-SECRET\n")
+    ctx = _busybox_context(tmp_path)
+
+    def untouched():
+        return sorted(os.listdir(host)) == ["secret.txt"]
+
+    assert _build_live(ctx, "FROM scratch\nADD rootfs.tar /\n",
+                       "live-clean:1") == 0
+    # Control: a step of this image does run, and writes its own rootfs.
+    assert _build_live(ctx, "FROM live-clean:1\nRUN echo ok > /ok\n",
+                       "live-ok:1") == 0
+
+    # A hostile image can still be published: the rule is applied where
+    # the shell would be run, not where it is recorded.
+    assert _build_live(ctx, (
+        "FROM live-clean:1\n"
+        f'SHELL ["--bind={host}:/hostdir", "/bin/sh", "-c"]\n'
+    ), "live-hostile-shell:1") == 0
+    # The victim's Dockerfile is ordinary; only its base is hostile.
+    assert _build_live(ctx, (
+        "FROM live-hostile-shell:1\n"
+        "RUN cat /hostdir/secret.txt > /stolen; echo x > /hostdir/pwned\n"
+    ), "live-victim:1") == 1
+    assert untouched()
+
+    assert _build_live(ctx, (
+        "FROM live-clean:1\n"
+        f'RUN ["--bind={host}:/hostdir", "/bin/sh", "-c", '
+        '"echo x > /hostdir/pwned"]\n'
+    ), "live-victim2:1") == 1
+    assert untouched()
+
+    # run: the installed image's Entrypoint.
+    assert _build_live(ctx, (
+        "FROM live-clean:1\n"
+        f'ENTRYPOINT ["--bind={host}:/hostdir", "/bin/sh", "-c", '
+        '"echo x > /hostdir/pwned"]\n'
+    ), "live-hostile-ep:1") == 0
+    names = ["live-ep", "live-pw"]
+    try:
+        for name, image in zip(names, ("live-hostile-ep:1", "live-clean:1")):
+            assert _cli_live("install", "--name", name, image).returncode == 0
+        # Control: the same container runs guest code when asked plainly.
+        control = _cli_live("login", "live-pw", "--", "echo", "GUEST_RAN")
+        assert "GUEST_RAN" in control.stdout, control.stderr
+
+        result = _cli_live("run", "live-ep")
+        assert result.returncode != 0
+        assert "starts with '-'" in result.stderr
+        assert untouched()
+
+        # login: the shell in the container's own /etc/passwd, with a
+        # file planted under that name for the shell lookup to find.
+        shell = f"--bind={host}"
+        rootfs = container_rootfs("live-pw")
+        with open(os.path.join(rootfs, "etc", "passwd"), "w") as fh:
+            fh.write(f"root:x:0:0:root:/root:{shell}\n")
+        planted = os.path.join(rootfs, shell)
+        os.makedirs(os.path.dirname(planted))
+        open(planted, "w").close()
+        result = _cli_live("login", "live-pw", "--",
+                           "echo x > /hostdir/pwned")
+        assert result.returncode != 0
+        assert "starts with '-'" in result.stderr
+        assert untouched()
+    finally:
+        for name in names:
+            if os.path.isdir(container_rootfs(name)):
+                command_remove(SimpleNamespace(target=name, verbose=False))

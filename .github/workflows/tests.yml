@@ -94,7 +94,10 @@ jobs:
         run: |
           set -Eeuo pipefail
           sudo apt-get update
-          sudo apt-get install -yq --no-install-recommends libtalloc2
+          # busybox-static: the guest of the live option-injection test,
+          # which skips without a statically linked busybox.
+          sudo apt-get install -yq --no-install-recommends libtalloc2 \
+            busybox-static
           # Artifacts do not keep the mode bits.
           chmod 0755 "${RUNNER_TEMP}/proot/bin/proot"
           echo "${RUNNER_TEMP}/proot/bin" >> "${GITHUB_PATH}"

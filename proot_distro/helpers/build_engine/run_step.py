@@ -21,7 +21,9 @@
 # Architecture: The RUN handler — the only Dockerfile instruction that
 # actually executes user code. The flow is:
 #
-#   1. Build the (shell-form or exec-form) command list.
+#   1. Build the (shell-form or exec-form) command list, and refuse one
+#      whose first word proot would read as its own option
+#      (proot_distro.execenv.guest_command_problem).
 #   2. Compute the recipe hash and consult the build cache. A hit
 #      replays the cached layer; no proot exec.
 #   3. Snapshot the rootfs, run the command under proot, snapshot
@@ -69,7 +71,8 @@ from proot_distro.constants import (
 from proot_distro import dirfd
 from proot_distro.atomic import publish_file
 from proot_distro.execenv import (
-    CONTAINER_MARKER, is_exportable, is_host_exec_var,
+    CONTAINER_MARKER, guest_command_problem, is_exportable,
+    is_host_exec_var,
 )
 from proot_distro.message import log_info, warn
 from proot_distro.arch import (
@@ -112,6 +115,20 @@ def do_run(engine, instr):
         else:
             command = list(stage.shell) + [str(instr["value"])]
         stdin_input = None
+
+    # The command's first word is where proot's own options end (see
+    # proot_distro.execenv), and it is a stranger's whenever the shell
+    # came from a base image's config or the step from its OnBuild. Asked
+    # before the cache, so a step this refuses is refused alike whether
+    # or not an earlier version of the program recorded a layer for it.
+    if not instr["exec_form"] and stage.shell:
+        what = (f"The shell of RUN at line {instr['lineno']} (set by SHELL "
+                f"or by the base image)")
+    else:
+        what = f"The command of RUN at line {instr['lineno']}"
+    problem = guest_command_problem(command, what)
+    if problem:
+        raise BuildError(problem)
 
     # Cache lookup.
     extra = _run_extra_inputs(engine)
@@ -239,6 +256,14 @@ def _identity_env(stage) -> dict:
 
 def _exec_proot(engine, stage, command, stdin_input):
     """Invoke proot against *stage*'s rootfs to execute *command*."""
+    # *command* is appended after proot's own options below, so its first
+    # word is where they end. do_run has already refused a bad one and
+    # named the line it came from; this holds the exec itself to the
+    # rule for any caller, before anything is prepared for the step.
+    problem = guest_command_problem(command, "The step's command")
+    if problem:
+        raise BuildError(problem)
+
     rootfs = stage.rootfs_dir
     # Absolute, from get_proot_bin(). subprocess resolves an executable
     # with no directory in it against os.get_exec_path(env) -- env being

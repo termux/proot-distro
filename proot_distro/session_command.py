@@ -30,7 +30,9 @@
 #      Android system paths, Termux $HOME / $PREFIX bridges.
 #   6. User-supplied --bind entries (with overlap warning), then -p when
 #      ports are redirected.
-#   7. Inner command (shell or run-mode inner argv).
+#   7. Inner command (shell or run-mode inner argv), refused when it
+#      names no program or its first word starts with '-' and so would
+#      be read as a proot option.
 
 import os
 
@@ -43,6 +45,7 @@ from proot_distro.constants import (
 )
 from proot_distro import dirfd
 from proot_distro.arch import ARCH_UNAME_M
+from proot_distro.execenv import guest_command_problem
 from proot_distro.message import warn
 from proot_distro.session_errors import SessionValidationFailure
 from proot_distro.shm import make_guest_tmp, make_shm_dir
@@ -102,6 +105,15 @@ def build_proot_args(
     source is a name proot resolves for itself; the pin covers our half
     of it, not proot's.
     """
+    # *inner* goes straight after proot's options, so its first word is
+    # where they end (see proot_distro.execenv). The callers in
+    # session_prepare refuse a bad one with a message naming where it
+    # came from; this is the argv itself holding the line, whoever
+    # composes it, before any host-side directory is made for it.
+    problem = guest_command_problem(inner, "the guest command")
+    if problem:
+        raise SessionValidationFailure(problem)
+
     context = _warning_context(context)
     args = [proot_bin] + list(emu_args)
 

@@ -292,6 +292,11 @@ Other values follow `subprocess.Popen`: `subprocess.PIPE`,
 arguments in a shell like `proot-distro login`. `run` follows the image's
 Entrypoint and Cmd rules.
 
+A command whose program name starts with `-` raises `OperationError`,
+whether it comes from the image or from you: `proot` would read it as one
+of its own options. Name such a program by its path, such as `./-tool`.
+Arguments after the program name may start with `-` as usual.
+
 **Startup limits.** `startup_timeout` is a number of seconds, or `None` for
 no limit. It and `cancel_event` apply only while the session is being set up.
 A timeout raises `SessionStartupTimeoutError`. Setup warnings reach your

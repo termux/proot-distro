@@ -1844,6 +1844,13 @@ cp proot_distro/completions/proot-distro.fish \
 - **No live state migration**: `backup`/`restore` archive the rootfs
   and the OCI manifest, but in-memory state of running processes is
   not preserved.
+- **Program names starting with `-` are refused**: `proot` would read
+  such a name as one of its own options. This applies to the program a
+  `RUN` step starts (also through `SHELL` or a base image's shell), an
+  image's `ENTRYPOINT`/`CMD`, the command given to `run`, and a
+  container's login shell. Name the program by its path instead, for
+  example `./-tool` or `/usr/bin/-tool`. Arguments after the program
+  name may start with `-` as usual.
 - **Cross-architecture Termux-type containers are not supported**: the
   host and the container share the same Termux prefix path, so QEMU
   emulation cannot hide the host's architecture-specific binaries.

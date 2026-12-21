@@ -48,9 +48,10 @@ from proot_distro.constants import (
     TERMUX_HOME,
     TERMUX_PREFIX,
 )
+from proot_distro.execenv import guest_command_problem
 from proot_distro.guestfile import guest_file_exists
 from proot_distro.locking import ContainerLock
-from proot_distro.message import quote_error
+from proot_distro.message import quote_error, quote_path
 from proot_distro.names import NAME_RULE_HINT, is_valid_name
 from proot_distro.operation_errors import OperationFailure
 from proot_distro.operations.context import OperationContext
@@ -346,6 +347,21 @@ def _resolve_run(config, arguments, container_name, work_dir):
         raise SessionValidationFailure(
             f"resolved command is empty for container '{container_name}'."
         )
+    # The first word is where proot's own options end (see
+    # proot_distro.execenv). It is the image's whenever the image has an
+    # Entrypoint, or a Cmd and no command was given -- a stranger's JSON,
+    # and on Termux a manifest the guest can rewrite.
+    if entrypoint:
+        source = "the image's Entrypoint"
+    elif arguments:
+        source = "the command given"
+    else:
+        source = "the image's Cmd"
+    problem = guest_command_problem(
+        inner, f"{source} for container '{container_name}'"
+    )
+    if problem:
+        raise SessionValidationFailure(problem)
     if work_dir:
         return inner, work_dir
     image_work_dir = config.get("WorkingDir")
@@ -473,7 +489,18 @@ def _base_environment(container_name, manifest, *, distro_type, user, home,
     return env
 
 
-def _check_shell(rootfs, shell, container_name, config, rootfs_fd):
+def _check_shell(rootfs, shell, container_name, config, rootfs_fd, user):
+    # Asked before the shell is looked for: the name comes out of the
+    # container's own /etc/passwd, it becomes the first word after
+    # proot's options, and a guest can plant a file under any name it
+    # likes -- `--bind=<host dir>` included -- for the lookup to find.
+    problem = guest_command_problem(
+        [shell],
+        f"the login shell of user '{quote_path(user)}' in container "
+        f"'{container_name}'",
+    )
+    if problem:
+        raise SessionValidationFailure(problem)
     if shell_available(rootfs, shell, root_fd=rootfs_fd):
         return
     has_command = bool(
@@ -535,7 +562,8 @@ def _prepare_with_rootfs(kind, container_name, arguments, options, inspect,
             )
         else:
             work_dir = work_dir or home
-            _check_shell(rootfs, shell, container_name, config, rootfs_fd)
+            _check_shell(rootfs, shell, container_name, config, rootfs_fd,
+                         login_user)
             inner = (
                 [shell, "-c", shlex.join(arguments)]
                 if arguments else [shell, "-l"]

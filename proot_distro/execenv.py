@@ -20,12 +20,16 @@
 
 import os
 
+from proot_distro.message import quote_path
+
 # Architecture: which environment variables belong to the *host side* of
 # a proot session rather than to the guest -- and, since both users of
 # that rule (login's env builders and the build's RUN launcher) hand a
 # dict to an exec, two more things they share: what a guest is told
 # about where it is running (IDENTITY_ENV_KEYS), and what may be an
-# environment string at all (is_exportable).
+# environment string at all (is_exportable). The same two callers also
+# share the other half of that exec, its argv: what may follow proot's
+# own options as the guest's command (guest_command_problem, below).
 #
 # proot has no way to set the guest's environment on its own: the dict
 # handed to os.execvpe(proot_bin, ...) is proot's own environment, and
@@ -56,6 +60,31 @@ import os
 # launcher assembling the environment proot is exec'd with -- and all
 # three drop it here. The Dockerfile's line still reaches the image
 # config it is a statement about; only the host-side exec is refused it.
+#
+# The argv is the same boundary by another route. proot reads its own
+# options from the front of its command line and stops at the first word
+# that does not start with '-'; that word and everything after it are
+# the guest's command. Both callers put the guest's command straight
+# after the options they composed, so the command's first word is where
+# proot's options end -- and one that starts with '-' is read as one
+# more of them. `--bind=/:/host` mounts the host's root inside the
+# guest, `--rootfs=/` makes the host the guest, `-q <program>` runs a
+# host program as the emulator; the words after it still run as the
+# guest's command, now confined by nothing. That first word is a
+# stranger's more often than not: a base image's Shell or OnBuild, a RUN
+# line, an installed image's Entrypoint or Cmd, the login shell in the
+# container's own /etc/passwd.
+#
+# proot has no `--` to end its options (it answers "unknown option
+# '--'"), so the rule that holds for every proot build is the plain one:
+# the first word may not start with '-'. Only the first word: after it
+# proot reads no more options, so `sh -c -x` is the guest's business. An
+# empty word and an empty argv are refused with it, since neither names
+# a program -- proot takes "" for one and fails on it, and starts the
+# guest's /bin/sh on its own when given no command at all, which made
+# `RUN []` a step that quietly ran a shell. Docker would look up a
+# program literally named `-x` on PATH; a path such as `./-x` still
+# reaches it here, and is what the refusal tells the user to write.
 
 _HOST_EXEC_PREFIXES = ("LD_", "PROOT_")
 
@@ -117,7 +146,32 @@ def is_exportable(key: str, value: str) -> bool:
     return len(encoded) < MAX_ENV_STRING_BYTES
 
 
+def guest_command_problem(argv, what: str):
+    """Why *argv* may not follow proot's options, or None when it may.
+
+    *argv* is the guest's command exactly as it would be appended to
+    proot's command line. *what* is a noun phrase naming that command in
+    the caller's terms ("The command of RUN at line 3", "the login shell
+    of user 'root'"); the answer is a whole sentence that begins with it,
+    so the caller picks its capitalisation. The program name is escaped
+    with quote_path, since it is usually a stranger's text.
+
+    Only argv[0] is looked at -- see the note at the top of this module
+    for why that is the whole rule.
+    """
+    if not argv:
+        return f"{what} is empty."
+    program = argv[0]
+    if not program:
+        return f"{what} names an empty program."
+    if program.startswith("-"):
+        return (f"{what}, '{quote_path(program)}', starts with '-', which "
+                "proot would read as one of its own options. Give the "
+                "program as a path instead.")
+    return None
+
+
 __all__ = (
     "CONTAINER_MARKER", "IDENTITY_ENV_KEYS", "MAX_ENV_STRING_BYTES",
-    "is_exportable", "is_host_exec_var",
+    "guest_command_problem", "is_exportable", "is_host_exec_var",
 )
