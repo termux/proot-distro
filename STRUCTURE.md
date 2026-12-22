@@ -233,7 +233,7 @@ Session implementation is split by concern:
 
 | Module | Role |
 | --- | --- |
-| `helpers/docker/` | Pure-Python registry client, with a lazy package index. `refs.py` (Docker's reference grammar, no I/O), `transport.py` (auth and the `PD_DOCKER_AUTH` check, redirects, JSON caps, refusal messages), `pull.py` (`pull_image`, and `require_manifest` for its first half; `is_registry_manifest` tells a pulled manifest from an archive's or a built one), `layers.py` (download + apply a layer), `cache.py` (manifest and layer caches, digest checks), `search.py` (Hub only), `media.py` (media types, canonical JSON). |
+| `helpers/docker/` | Pure-Python registry client, with a lazy package index. `refs.py` (Docker's reference grammar, no I/O), `transport.py` (the User-Agent, `registry_request`, auth and the `PD_DOCKER_AUTH` check, redirects, JSON caps, refusal messages), `pull.py` (`pull_image`, and `require_manifest` for its first half; `is_registry_manifest` tells a pulled manifest from an archive's or a built one), `layers.py` (download + apply a layer), `cache.py` (manifest and layer caches, digest checks), `search.py` (Hub only), `media.py` (media types, canonical JSON). |
 | `helpers/dockerfile.py` | Pure Dockerfile parser. No execution and no variable expansion. |
 | `helpers/build_engine/` | Dockerfile interpreter. `engine.py` (`BuildEngine`: FROM, dispatch, history), `stage.py` (per-FROM state and descriptors), `handlers.py` (metadata-only instructions and the dispatch table), `run_step.py` (RUN under proot), `copy_step.py` (COPY/ADD), `users.py`, `dockerignore.py`, `parsing.py`, `constants.py`, `errors.py`. |
 | `helpers/layer_diff.py` | Snapshot the rootfs before and after a RUN, diff, write a gzipped OCI layer with whiteouts. `layer_stream()` is the hash + gzip + hash pipeline, used by `layer_spool.py` too. |
@@ -399,7 +399,10 @@ rewrite anything under `RUNTIME_DIR` and `BASE_CACHE_DIR`.
   deleted: the copy obtained again is renamed over it, and only the exclusive
   cache lock's holder unlinks blobs (`operations/layer_gc.py`).
 - **Credentials go where they were addressed.** `same_auth_origin` guards
-  redirects and upload locations. TLS is the default and plaintext needs
+  redirects and upload locations. A token is for the host whose challenge
+  asked for it: when a front end redirects the `/v2/` probe to another
+  registry, only that registry gets the token (`DelegatedAuth`,
+  `registry_request`). TLS is the default and plaintext needs
   `--allow-insecure`. Redirects never leave HTTPS or change scheme.
 - **Exceptions end in a message.** Network and parse failures are converted to
   a reported error. Everything read from a filesystem or the network goes

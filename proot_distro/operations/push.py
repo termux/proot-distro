@@ -61,7 +61,7 @@ from proot_distro.helpers.docker.media import (
     DOCKER_MANIFEST_MEDIA, OCI_MANIFEST_MEDIA, canonical_json,
 )
 from proot_distro.helpers.download import (
-    NETWORK_TIMEOUT, new_request, retry_http,
+    NETWORK_TIMEOUT, retry_http,
 )
 from proot_distro.helpers.docker.refs import (
     InvalidReference, parse_tag_reference, with_explicit_tag,
@@ -74,8 +74,7 @@ from proot_distro.helpers.docker.transport import (
     opener,
     push_denied_msg,
     rate_limited_msg,
-    same_auth_origin,
-    _ua,
+    registry_request,
 )
 from proot_distro.operations import layer_gc
 from proot_distro.operations.context import OperationContext
@@ -218,34 +217,12 @@ def _resolve_upload_url(base: str, location: str) -> str:
     return base.rstrip("/") + "/" + location
 
 
-def _headers_for(headers: dict, base: str, url: str) -> dict:
-    """*headers* for a request to *url*: the credential only on the registry.
-
-    The Authorization header -- a Bearer token issued for the registry at
-    *base*, or a Basic registry's password itself -- is for that origin
-    alone, and the upload Location is a header the registry's answer
-    named -- an absolute one can point anywhere. Reusing the same headers
-    for the PUT sent the credential to whatever host it named; verified
-    with a `Location: https://evil.example/upload/1`. Docker's client keys its
-    authorizer on the registry it pinged and sends nothing to another
-    origin, and so does this: the request still goes (a registry may
-    legitimately hand out a pre-signed upload URL on a store of its
-    own), it simply goes without the credential.
-    """
-    if same_auth_origin(base, url):
-        return headers
-    return {k: v for k, v in headers.items() if k != "Authorization"}
-
-
 def _blob_exists(
     repo: str, digest: str, auth: str, base: str, insecure: bool = False,
 ) -> bool:
     """Return True iff blob *digest* already exists on the registry."""
     url = f"{base}/v2/{repo}/blobs/{digest}"
-    headers = {**_ua()}
-    if auth:
-        headers["Authorization"] = auth
-    req = new_request(url, method="HEAD", headers=headers)
+    req = registry_request(url, auth, base, method="HEAD")
 
     def _attempt():
         with opener(insecure).open(req) as resp:
@@ -297,31 +274,28 @@ def _upload_blob_bytes(
     the *content* of the blob and is set separately when the manifest
     itself is uploaded.
     """
-    headers = {**_ua()}
-    if auth:
-        headers["Authorization"] = auth
-
     def _attempt():
         # A retry re-opens the upload session: the POST yields a fresh upload
         # Location, then the monolithic (content-addressed) PUT re-sends the
         # same bytes — safe to repeat.
-        post_req = new_request(
-            f"{base}/v2/{repo}/blobs/uploads/",
+        post_req = registry_request(
+            f"{base}/v2/{repo}/blobs/uploads/", auth, base,
             data=b"",
             method="POST",
-            headers={**headers, "Content-Length": "0"},
+            headers={"Content-Length": "0"},
         )
         with opener(insecure).open(post_req) as resp:
             location = resp.headers.get("Location", "")
         put_url = _resolve_upload_url(base, location)
         sep = "&" if "?" in put_url else "?"
         put_url = f"{put_url}{sep}digest={urllib.parse.quote(digest, safe='')}"
-        put_req = new_request(
-            put_url,
+        # *put_url* is wherever the registry said; registry_request sends
+        # the credential there only if it is the registry's own.
+        put_req = registry_request(
+            put_url, auth, base,
             data=data,
             method="PUT",
             headers={
-                **_headers_for(headers, base, put_url),
                 "Content-Type": "application/octet-stream",
                 "Content-Length": str(len(data)),
             },
@@ -347,19 +321,16 @@ def _upload_blob_fd(
     the digest check was made on — see cache.open_required_layer. Each
     attempt rewinds it, since a retry re-streams from the start.
     """
-    headers = {**_ua()}
-    if auth:
-        headers["Authorization"] = auth
     size = os.fstat(src_fd).st_size
 
     def _attempt():
         # A retry re-opens the upload session and re-streams the file from the
         # start, so each attempt is a complete, self-contained upload.
-        post_req = new_request(
-            f"{base}/v2/{repo}/blobs/uploads/",
+        post_req = registry_request(
+            f"{base}/v2/{repo}/blobs/uploads/", auth, base,
             data=b"",
             method="POST",
-            headers={**headers, "Content-Length": "0"},
+            headers={"Content-Length": "0"},
         )
         with opener(insecure).open(post_req) as resp:
             location = resp.headers.get("Location", "")
@@ -372,12 +343,11 @@ def _upload_blob_fd(
                 reader = _ProgressReader(
                     fh, size, label or digest[:19], digest,
                 )
-                put_req = new_request(
-                    put_url,
+                put_req = registry_request(
+                    put_url, auth, base,
                     data=reader,
                     method="PUT",
                     headers={
-                        **_headers_for(headers, base, put_url),
                         "Content-Type": "application/octet-stream",
                         "Content-Length": str(size),
                     },
@@ -408,14 +378,13 @@ def _put_manifest(
     _check_answer() is what decides whether it agrees with *body*.
     """
     url = f"{base}/v2/{repo}/manifests/{reference}"
-    headers = {
-        **_ua(),
-        "Content-Type": media_type,
-        "Content-Length": str(len(body)),
-    }
-    if auth:
-        headers["Authorization"] = auth
-    req = new_request(url, data=body, method="PUT", headers=headers)
+    req = registry_request(
+        url, auth, base, data=body, method="PUT",
+        headers={
+            "Content-Type": media_type,
+            "Content-Length": str(len(body)),
+        },
+    )
 
     def _attempt():
         with opener(insecure).open(req) as resp:

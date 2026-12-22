@@ -22,13 +22,12 @@
 # Three concerns live here, beside the messages that explain a
 # registry's refusals:
 #
-#   - User-Agent header generation (so registries can spot us). It
-#     names this program and nothing else, though that has a price on
-#     a front end that routes by it: docker.n8n.io redirects Docker's
-#     own client, picked out by its User-Agent, to Docker Hub and
-#     relays everyone else through its own few addresses, whose
-#     anonymous Docker Hub quota is spent more often than not
-#     (rate_limited_msg says so, and where else to pull from).
+#   - User-Agent header generation. It opens with `docker/`, which is
+#     how a registry front end tells a Docker client from the rest, and
+#     names this program after it (_ua). docker.n8n.io is why: it
+#     redirects a Docker client to Docker Hub, and relays everyone else
+#     through its own few addresses, whose anonymous Docker Hub quota
+#     is spent more often than not.
 #   - Authorization-stripping redirect handler — Docker Hub blob URLs
 #     redirect to CDN hosts that reject Bearer tokens with HTTP 400.
 #     Python's default redirect handler keeps headers across hops, so
@@ -47,9 +46,17 @@
 #
 # A credential goes only where it was addressed. same_auth_origin() is
 # the one rule for that: the redirect handler asks it before carrying a
-# header on to the next hop, and push asks it before carrying the
-# Authorization header -- the Bearer token, or a Basic registry's
-# password itself -- to the upload Location a registry hands back. The
+# header on to the next hop, and registry_request(), which builds every
+# request pull and push make, asks it before adding the Authorization
+# header -- the Bearer token, or a Basic registry's password itself --
+# to a URL, the upload Location a registry hands back included. A token
+# belongs to whoever asked for it. That is the registry itself, or the
+# host its /v2/ redirects to: a front end such as docker.n8n.io sends a
+# Docker client on to Docker Hub, whose challenge it is that names the
+# token service. Such a token is a DelegatedAuth, which carries the
+# origin it is for: the front end never sees it, and the request picks
+# it up when the front end redirects it there. Docker's client keeps its
+# challenges by the host that made them, to the same effect. The
 # token exchange is the other side of the same coin -- PD_DOCKER_AUTH is
 # sent as Basic to whatever realm the registry's challenge names, since
 # that is how the protocol works (Docker Hub's realm is auth.docker.io,
@@ -91,6 +98,7 @@ from proot_distro.helpers.docker.refs import parse_image_ref, registry_key
 from proot_distro.helpers.download import (
     NETWORK_ERRORS,
     RedirectPolicyHandler,
+    RedirectRefused,
     certificate_error_msg,
     declared_length,
     http_opener,
@@ -177,7 +185,19 @@ MAX_METADATA_BYTES = 16 * 1024 * 1024
 
 
 def _ua() -> dict:
-    return {"User-Agent": f"{PROGRAM_NAME}/{program_version()}"}
+    """The User-Agent header of every request to a registry.
+
+    `docker/<this program's version> (proot-distro)`. The product comes
+    first because that is what front ends match on: docker.n8n.io takes
+    any text opening with `docker/` for a Docker client, and one that
+    only holds it further on for something else. The comment says who is
+    really asking. The version is this program's own ("rolling" from a
+    checkout), so no Docker release is claimed.
+
+    For registries only. A plain file download (helpers/download.py)
+    names this program and nothing else.
+    """
+    return {"User-Agent": f"docker/{program_version()} ({PROGRAM_NAME})"}
 
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -218,6 +238,52 @@ def same_auth_origin(from_url: str, to_url: str) -> bool:
     )
 
 
+class DelegatedAuth(str):
+    """An Authorization value for an origin other than the registry's own.
+
+    What get_auth_token() resolves when the registry's /v2/ redirected
+    the probe and *origin*, a URL on the host it led to, asked for the
+    credential. Never put into a header by hand: registry_request()
+    decides which requests carry it.
+    """
+
+    def __new__(cls, value: str, origin: str):
+        self = super().__new__(cls, value)
+        self.origin = origin
+        return self
+
+
+def registry_request(
+    url: str, auth: str, base: str, *, method: str = None, data=None,
+    headers: dict = None,
+):
+    """Build a request to *url* on behalf of the registry at *base*.
+
+    *auth* and *base* are what get_auth_token() returned. *auth* goes into
+    the request only when *url* is on the origin it is for: *base*, or a
+    DelegatedAuth's own. *url* need not be on either. An upload Location
+    is a header the registry's answer named, and an absolute one can
+    point anywhere; a registry may legitimately hand out a pre-signed
+    upload URL on a store of its own, so the request still goes, without
+    the credential.
+
+    A DelegatedAuth that is not for *url* stays with the request, for the
+    redirect handler to add should the request be redirected to the
+    origin it is for.
+    """
+    req = new_request(
+        url, data=data, method=method, headers={**_ua(), **(headers or {})},
+    )
+    if not auth:
+        return req
+    delegated = isinstance(auth, DelegatedAuth)
+    if same_auth_origin(auth.origin if delegated else base, url):
+        req.add_header("Authorization", str(auth))
+    elif delegated:
+        req.delegated_auth = auth
+    return req
+
+
 class AuthStrippingRedirectHandler(RedirectPolicyHandler):
     """Strip the Authorization header when a redirect leaves the origin.
 
@@ -231,15 +297,52 @@ class AuthStrippingRedirectHandler(RedirectPolicyHandler):
     asked first: a redirect from HTTPS to plain HTTP is refused unless
     *allow_plaintext* (--allow-insecure), and one that is followed there
     still loses the header, since it is not the same origin.
+
+    A request holding a DelegatedAuth (registry_request) is the other way
+    round: it set out without a header, and gets one on the hop that
+    reaches the origin the credential is for. From there it is a header
+    like any other, dropped when the next hop leaves.
+
+    Only reads are redirected. urllib repeats a redirected POST as a GET
+    with no body, so an upload session a front end sends elsewhere would
+    be asked for with a request that cannot open one, and it answers a
+    redirected PUT with an HTTPError that retry_http takes for transient.
+    Both are refused here instead, naming the host the upload was sent
+    to: behind a front end, that is the registry to push to.
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.get_method() not in ("GET", "HEAD"):
+            if fp is not None:
+                fp.close()
+            here, there = _host_of(req.full_url), _host_of(newurl)
+            hint = "" if here == there else (
+                " If that is a registry, push to it by its own name."
+            )
+            raise RedirectRefused(
+                f"'{quote_path(here)}' redirects uploads to "
+                f"'{quote_path(there)}', which is not supported.{hint}"
+            )
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is None:
             return None
         if not same_auth_origin(req.full_url, newurl):
             new_req.headers.pop("Authorization", None)
+        delegated = getattr(req, "delegated_auth", None)
+        if delegated is not None:
+            if same_auth_origin(delegated.origin, newurl):
+                new_req.add_header("Authorization", str(delegated))
+            else:
+                new_req.delegated_auth = delegated
         return new_req
+
+
+def _host_of(url: str) -> str:
+    """The host and port *url* names, or all of it if it names none."""
+    try:
+        return urllib.parse.urlsplit(url).netloc.rpartition("@")[2] or url
+    except ValueError:
+        return url
 
 
 def _build_opener(insecure: bool):
@@ -507,11 +610,11 @@ def _relays_docker_hub(registry: str, exc: urllib.error.HTTPError) -> bool:
     Docker Hub marks every answer it counts against a pull quota with
     Docker-RateLimit-Source, the address or account the pull was counted
     against. The same header on a refusal from another registry is a
-    front end passing requests on to Docker Hub -- a vanity name such as
-    docker.n8n.io, a pull-through mirror. The refusal has to have come
-    from that registry itself: one that redirected the request to Docker
-    Hub (as such front ends do for clients they recognise) got its
-    answer from Docker Hub, counted against this machine's own address.
+    front end passing requests on to Docker Hub -- a vanity name, a
+    pull-through mirror. The refusal has to have come from that registry
+    itself: one that redirected the request to Docker Hub (as
+    docker.n8n.io does for a Docker client, see _ua) got its answer from
+    Docker Hub, counted against this machine's own address.
     """
     if not registry or exc.headers is None:
         return False
@@ -803,7 +906,9 @@ def get_auth_token(
     anonymous client of one that wants Basic). The header goes only to
     *base_url*'s origin: a redirect elsewhere drops it
     (AuthStrippingRedirectHandler), and so does an upload Location
-    elsewhere (push._headers_for).
+    elsewhere (registry_request). When /v2/ redirected the probe to
+    another origin and the Bearer challenge is that one's, the token is
+    for it and not for *base_url*, and comes as a DelegatedAuth.
 
     `actions` is a comma-separated list of registry actions to request,
     such as 'pull' (default), 'push', or 'pull,push'. The push flow
@@ -926,7 +1031,13 @@ def get_auth_token(
             data = decode_json_object(
                 _request_body(op.open, token_req, what), what,
             )
-            return _bearer(_grant_token(data, what)), base
+            token = _bearer(_grant_token(data, what))
+            # The URL that answered 401, after any redirect. The token is
+            # for whoever asked: sent to *base* as it once was, it handed
+            # a front end the token of the registry behind it.
+            if token and not same_auth_origin(base, exc.filename):
+                token = DelegatedAuth(token, exc.filename)
+            return token, base
         except urllib.error.URLError as exc:
             # The server speaks TLS but its certificate is untrusted. Only
             # reachable when enforcing HTTPS (the insecure opener skips

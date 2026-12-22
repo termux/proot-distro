@@ -302,14 +302,21 @@ networks give one address to many people. When a registry answers
 try again, if the registry says. Pulling with an account
 (`PD_DOCKER_AUTH`) gets a limit of its own.
 
-Some registries only pass requests on to Docker Hub, for example
-`docker.n8n.io`. Everyone pulling through them anonymously shares one
-Docker Hub limit, so it is often used up. The error message names the
-image's Docker Hub name; install from there instead:
+Some registries only pass requests on to Docker Hub. Everyone pulling
+through them anonymously shares one Docker Hub limit, so it is often
+used up. The error message names the image's Docker Hub name; install
+from there instead:
 
 ```sh
-# Instead of docker.n8n.io/n8nio/n8n:latest
+# Instead of mirror.example.com/n8nio/n8n:latest
 proot-distro install n8nio/n8n:latest
+```
+
+Others, such as `docker.n8n.io`, send Docker clients on to Docker Hub.
+PRoot-Distro is treated as one, so these images install normally:
+
+```sh
+proot-distro install docker.n8n.io/n8nio/n8n:latest
 ```
 
 Layers are cached in `$BASE_CACHE_DIR/oci_layers/` and reused on
@@ -1726,6 +1733,9 @@ directly over `urllib`:
   (e.g. `ghcr.io/myorg/myimage:tag`). PRoot-Distro probes
   `https://<registry>/v2/`, follows the OCI Bearer auth challenge, and
   pulls an anonymous token.
+- Registries see PRoot-Distro as `docker/<version> (proot-distro)`, where
+  the version is PRoot-Distro's own. Some registries only work well with
+  clients that introduce themselves this way.
 - Manifest lists are resolved to the platform that matches your CPU
   (or the `--architecture` override).
 - Each layer blob is downloaded with its **SHA-256 verified** before

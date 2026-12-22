@@ -27,7 +27,8 @@
 #                    and the digest checks every blob consumer runs
 #                    before trusting a cached file's name.
 #   media.py       — OCI/Docker media-type constants + canonical_json.
-#   transport.py   — User-Agent, AuthStrippingRedirectHandler, the
+#   transport.py   — User-Agent, registry_request (which requests carry
+#                    the credential), AuthStrippingRedirectHandler, the
 #                    PD_DOCKER_AUTH check and token exchange.
 #   layers.py      — download_blob + apply_layer (delegates to
 #                    helpers/tar_extract for the per-member loop).

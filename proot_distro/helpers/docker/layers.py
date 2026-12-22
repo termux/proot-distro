@@ -31,13 +31,13 @@ from proot_distro.atomic import atomic_replace
 from proot_distro.progress import clear_bar, draw_bytes_bar
 from proot_distro.operation_errors import IntegrityFailure
 from proot_distro.helpers.download import (
-    declared_length, new_request, require_complete_body, retry_http,
+    declared_length, require_complete_body, retry_http,
 )
 from proot_distro.helpers.docker.cache import (
     layer_cache_path, open_verified_layer, split_digest,
 )
 from proot_distro.helpers.docker.transport import (
-    opener, _ua,
+    opener, registry_request,
 )
 from proot_distro.helpers.tar_extract import extract_tar_fd_to_rootfs
 
@@ -74,10 +74,7 @@ def download_blob(
     _algo, expected_hex = split_digest(digest)
 
     url = f"{base}/v2/{repo}/blobs/{digest}"
-    headers = {**_ua()}
-    if auth:
-        headers["Authorization"] = auth
-    req = new_request(url, headers=headers)
+    req = registry_request(url, auth, base)
 
     def _attempt():
         # Fresh hasher per attempt: a retry re-downloads the whole blob, so

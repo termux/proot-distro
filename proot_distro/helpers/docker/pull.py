@@ -48,7 +48,7 @@ from proot_distro.operation_errors import NetworkFailure
 from proot_distro.message import log_info, log_error, warn
 from proot_distro.progress import fmt_size
 from proot_distro.helpers.download import (
-    NETWORK_ERRORS, declared_length, new_request, require_complete_body,
+    NETWORK_ERRORS, declared_length, require_complete_body,
     retry_http,
 )
 from proot_distro.helpers.docker.cache import (
@@ -79,7 +79,7 @@ from proot_distro.helpers.docker.transport import (
     insecure_for,
     opener,
     rate_limited_msg,
-    _ua,
+    registry_request,
 )
 
 
@@ -108,10 +108,9 @@ def _manifest_body(
     get_auth_token() resolved, or '' for none.
     """
     url = f"{base}/v2/{repo}/manifests/{ref}"
-    headers = {**_ua(), "Accept": _ACCEPT_HEADER}
-    if auth:
-        headers["Authorization"] = auth
-    req = new_request(url, headers=headers)
+    req = registry_request(
+        url, auth, base, headers={"Accept": _ACCEPT_HEADER},
+    )
 
     def _attempt():
         with opener(insecure).open(req) as resp:
@@ -342,10 +341,7 @@ def _download_config(
     """
     split_digest(cfg_digest)
     url = f"{base}/v2/{repo}/blobs/{cfg_digest}"
-    headers = {**_ua()}
-    if auth:
-        headers["Authorization"] = auth
-    req = new_request(url, headers=headers)
+    req = registry_request(url, auth, base)
 
     def _attempt():
         # A config blob is metadata: parsed whole, never streamed,

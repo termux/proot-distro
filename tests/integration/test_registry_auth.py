@@ -771,6 +771,81 @@ def test_a_docker_hub_push_authenticates_at_the_hub_token_service(
     _assert_credentials_in_place(registry)
 
 
+# ----- front ends ----------------------------------------------------------
+#
+# docker.n8n.io and lscr.io are names in front of Docker Hub and GHCR: they
+# redirect a client whose User-Agent opens with "docker/" to the registry
+# behind them, and relay any other through a few addresses of their own,
+# whose shared quota is spent. proot-distro got the relay's 429. Taken for
+# a Docker client, it is redirected, the /v2/ probe included -- so the
+# challenge, and the token it leads to, are those of the registry behind.
+
+@pytest.fixture
+def front_registry(no_proxy, monkeypatch):
+    """The trusted TLS registry, with a front end redirecting to it."""
+    monkeypatch.setenv("SSL_CERT_FILE", CA_FILE)
+    _rebuild_openers(monkeypatch)
+    reg = FakeRegistry(front=True)
+    yield reg
+    reg.close()
+
+
+@pytest.mark.parametrize("password", ["", ALICE],
+                         ids=["anonymous", "account"])
+def test_an_image_is_pulled_through_a_redirecting_front_end(
+        front_registry, monkeypatch, tmp_path, password):
+    reg = front_registry
+    reg.add_image("team/app", "1", FILES, CONFIG)
+    if password:
+        monkeypatch.setenv("PD_DOCKER_AUTH", "alice:s3cret")
+    else:
+        monkeypatch.delenv("PD_DOCKER_AUTH", raising=False)
+        reg.public.add("team/app")
+    root = _rootfs(tmp_path)
+    meta = pull_image_into(f"{reg.host('front')}/team/app:1", str(root),
+                           "x86_64")
+    assert (root / "etc" / "motd").read_bytes() == b"private bits\n"
+    assert meta["image_config"]["config"]["Env"] == ["FROM_THE_IMAGE=1"]
+    # Manifest, config and layer all went by way of the front end, and
+    # the token was asked for once.
+    front = [s.path for s in reg.seen("front")]
+    assert front[0] == "/v2/" and len(front) == 4
+    assert reg.token_scopes()[-1] == "repository:team/app:pull"
+    assert len(reg.token_scopes()) == (2 if password else 1)
+    _assert_credentials_in_place(reg, password)
+
+
+def test_every_registry_request_introduces_the_program_as_docker(
+        front_registry, monkeypatch, tmp_path):
+    reg = front_registry
+    reg.add_image("team/app", "1", FILES, CONFIG)
+    monkeypatch.setenv("PD_DOCKER_AUTH", "alice:s3cret")
+    pull_image_into(f"{reg.host('front')}/team/app:1",
+                    str(_rootfs(tmp_path)), "x86_64")
+    agents = {s.user_agent for s in reg.seen()}
+    assert agents == {
+        f"docker/{constants.program_version()} (proot-distro)"}
+    assert {s.role for s in reg.seen()} == {"front", "registry", "auth",
+                                            "cdn"}
+
+
+def test_a_push_through_a_front_end_names_the_registry_behind_it(
+        front_registry, builders, monkeypatch, capsys):
+    reg = front_registry
+    ref = f"{reg.host('front')}/team/app:1"
+    _built(builders, ref, get_device_cpu_arch(), "team/app")
+    monkeypatch.setenv("PD_DOCKER_AUTH", "alice:s3cret")
+    with pytest.raises(SystemExit) as exc:
+        command_push(_push_args(ref))
+    assert exc.value.code == 1
+    err = " ".join(capsys.readouterr().err.split())
+    assert (f"'{reg.host('front')}' redirects uploads to "
+            f"'{reg.host('registry')}'") in err
+    assert "retrying" not in err
+    assert reg.blobs == {} and reg.manifests == {}
+    _assert_credentials_in_place(reg)
+
+
 # ----- registries that check passwords themselves --------------------------
 #
 # A registry whose /v2/ challenge is Basic has no token service: Docker

@@ -2,7 +2,8 @@
 # real pull and push pipelines -- transport, openers, redirect policy and
 # all -- can be driven end to end without a network.
 #
-# Three servers on 127.0.0.1, each its own origin (a port of its own):
+# Three servers on 127.0.0.1, each its own origin (a port of its own),
+# and a fourth when asked for:
 #
 #   registry  The /v2/ API. The probe of /v2/ answers 401 with a Bearer
 #             challenge naming the token service as its realm, and 200
@@ -23,6 +24,14 @@
 #             them to pre-signed storage URLs, and optionally where upload
 #             sessions are handed off. Like those stores it refuses any
 #             request carrying an Authorization header with HTTP 400.
+#   front     With front=True: a vanity name for the registry, as
+#             docker.n8n.io is for Docker Hub. A client whose User-Agent
+#             opens with "docker/" is redirected (302) to the registry;
+#             anyone else gets the 429 of a relay whose shared Docker
+#             Hub quota is spent. front_redirects="probe" makes it one
+#             that redirects /v2/ alone, whoever asks, and answers the
+#             rest itself with a 404: what it would take to be handed a
+#             token issued for the registry behind it.
 #
 # With scheme="basic" there is no token service to speak of: the probe's
 # challenge is Basic, and the registry checks an account's password on
@@ -93,6 +102,7 @@ class Seen(NamedTuple):
     method: str
     path: str
     authorization: str
+    user_agent: str = ""
 
 
 def basic(user: str, password: str) -> str:
@@ -113,8 +123,9 @@ class FakeRegistry:
     """The three servers and the state they share. Close with close()."""
 
     def __init__(self, *, tls: bool = True, scheme: str = "bearer",
-                 service: str = "fake-registry"):
+                 service: str = "fake-registry", front: bool = False):
         self.tls = tls
+        self.front_redirects = "all"
         self.scheme = scheme
         self.service = service
         self.users = {"alice": "s3cret"}
@@ -149,7 +160,8 @@ class FakeRegistry:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(_CERT_FILE, _KEY_FILE)
         try:
-            for role in ("registry", "auth", "cdn"):
+            for role in ("registry", "auth", "cdn") \
+                    + (("front",) if front else ()):
                 handler = type(f"_{role}", (_Handler,),
                                {"role": role, "state": self})
                 server = _Server(("127.0.0.1", 0), handler)
@@ -268,6 +280,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.state.requests.append(Seen(
                 self.role, self.command, self.path,
                 self.headers.get("Authorization") or "",
+                self.headers.get("User-Agent") or "",
             ))
         getattr(self, "_" + self.role)()
 
@@ -485,6 +498,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             "Docker-Content-Digest": digest,
             "Location": f"/v2/{repo}/blobs/{digest}",
         })
+
+    # ----- front ----------------------------------------------------------
+
+    def _front(self):
+        st = self.state
+        if st.front_redirects == "probe":
+            if self.url.path != "/v2/":
+                return self._error(404, "NOT_FOUND")
+        elif not (self.headers.get("User-Agent") or "").startswith("docker/"):
+            return self._error(429, "TOOMANYREQUESTS", {
+                "Docker-RateLimit-Source": "192.0.2.1"})
+        return self._reply(302, headers={
+            "Location": st.url("registry") + self.path})
 
     # ----- cdn ------------------------------------------------------------
 

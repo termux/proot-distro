@@ -212,6 +212,128 @@ def test_same_auth_origin(a, b, same):
     assert transport.same_auth_origin(a, b) is same
 
 
+# ----- how the program introduces itself ----------------------------------
+
+def test_the_user_agent_is_a_docker_clients_and_says_whose(monkeypatch):
+    # docker.n8n.io, lscr.io and the like know a Docker client by a
+    # User-Agent opening with "docker/"; the version and the name after it
+    # are this program's own.
+    monkeypatch.setattr(transport, "program_version", lambda: "5.12.0")
+    assert transport._ua() == {"User-Agent": "docker/5.12.0 (proot-distro)"}
+    req = transport.registry_request("https://reg.example/v2/", "",
+                                     "https://reg.example")
+    assert req.get_header("User-agent") == "docker/5.12.0 (proot-distro)"
+
+
+# ----- which requests carry the credential --------------------------------
+
+_HUB_ORIGIN = "https://registry-1.docker.io/v2/"
+
+
+@pytest.mark.parametrize("url, carried", [
+    ("https://reg.example/v2/x/manifests/1", True),
+    ("https://reg.example:443/v2/x/blobs/uploads/1", True),
+    # An upload Location is whatever the registry's answer said.
+    ("https://evil.example/upload/1", False),
+    ("http://reg.example/upload/1", False),
+    ("https://reg.example:8443/upload/1", False),
+])
+def test_a_credential_is_sent_to_the_registry_alone(url, carried):
+    req = transport.registry_request(url, "Bearer T", "https://reg.example",
+                                     method="PUT", data=b"x")
+    assert req.get_header("Authorization") == ("Bearer T" if carried else None)
+    assert not hasattr(req, "delegated_auth")
+    assert req.get_method() == "PUT"
+
+
+def test_no_credential_is_no_header():
+    req = transport.registry_request("https://reg.example/v2/", "",
+                                     "https://reg.example")
+    assert not req.has_header("Authorization")
+
+
+def test_a_delegated_credential_is_not_for_the_registry_itself():
+    auth = transport.DelegatedAuth("Bearer T", _HUB_ORIGIN)
+    req = transport.registry_request(
+        "https://front.example/v2/x/manifests/1", auth,
+        "https://front.example")
+    assert not req.has_header("Authorization")
+    assert req.delegated_auth is auth
+    # A URL on the origin it is for gets it straight away.
+    req = transport.registry_request(
+        "https://registry-1.docker.io/v2/x/blobs/uploads/1", auth,
+        "https://front.example")
+    assert req.get_header("Authorization") == "Bearer T"
+
+
+def _follow(req, *urls):
+    """The request left after being redirected to each of *urls* in turn."""
+    handler = transport.AuthStrippingRedirectHandler()
+    for url in urls:
+        req = handler.redirect_request(
+            req, None, 302, "Found", email.message.Message(), url)
+    return req
+
+
+def _delegated_request(**kw):
+    return transport.registry_request(
+        "https://front.example/v2/x/blobs/sha256:aa",
+        transport.DelegatedAuth("Bearer T", _HUB_ORIGIN),
+        "https://front.example", **kw)
+
+
+def test_a_delegated_credential_is_picked_up_where_it_belongs():
+    hub = "https://registry-1.docker.io/v2/x/blobs/sha256:aa"
+    req = _follow(_delegated_request(), hub)
+    assert req.get_header("Authorization") == "Bearer T"
+    # A detour does not lose it, and does not see it either.
+    detour = _follow(_delegated_request(), "https://front.example/elsewhere",
+                     "https://other.example/x")
+    assert not detour.has_header("Authorization")
+    assert _follow(detour, hub).get_header("Authorization") == "Bearer T"
+    # Storage, the hop after, gets nothing, as for any other request.
+    cdn = _follow(req, "https://cdn.example.net/blob?sig=x")
+    assert not cdn.has_header("Authorization")
+    assert not hasattr(cdn, "delegated_auth")
+
+
+@pytest.mark.parametrize("url", [
+    "https://evil.example/v2/x/blobs/sha256:aa",
+    "https://registry-1.docker.io.evil.example/v2/",
+    "https://registry-1.docker.io:8443/v2/",
+    "https://registry-1.docker.io@evil.example/v2/",
+])
+def test_a_delegated_credential_goes_nowhere_else(url):
+    assert not _follow(_delegated_request(), url).has_header("Authorization")
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_a_redirected_upload_is_refused_and_says_where_it_was_sent(method):
+    # urllib would repeat the POST as a GET, which opens no upload.
+    fp = io.BytesIO()
+    with pytest.raises(download.RedirectRefused) as exc:
+        transport.AuthStrippingRedirectHandler().redirect_request(
+            _delegated_request(method=method, data=b""), fp, 302, "Found",
+            email.message.Message(),
+            "https://user:pw@registry-1.docker.io/v2/x\x1b/blobs/uploads/")
+    text = str(exc.value)
+    assert "'front.example' redirects uploads to 'registry-1.docker.io'" \
+        in text
+    assert "push to it by its own name" in text
+    assert "pw" not in text and "\x1b" not in text
+    assert fp.closed
+    assert not download.is_retryable_http_error(exc.value)
+
+
+def test_an_upload_redirected_within_a_registry_names_no_other_one():
+    req = transport.registry_request(
+        "https://reg.example/v2/x/blobs/uploads/", "Bearer T",
+        "https://reg.example", method="POST", data=b"")
+    with pytest.raises(download.RedirectRefused) as exc:
+        _follow(req, "https://reg.example/v2/y/blobs/uploads/")
+    assert "own name" not in str(exc.value)
+
+
 # ----- token exchange (mocked) --------------------------------------------
 
 class _FakeResp:
@@ -505,6 +627,46 @@ def test_an_empty_grant_sends_no_authorization(monkeypatch):
     # Not "Bearer " with nothing after it: no header at all.
     _patch_hub(monkeypatch, lambda req, *a, **k: _FakeResp({"token": ""}))
     assert transport.get_auth_token("library/x")[0] == ""
+
+
+# ----- a challenge from behind the registry -------------------------------
+
+def _front_end(final_url):
+    """/v2/ is redirected, and *final_url* is what answers 401."""
+    def fake_open(req, *a, **k):
+        if "/token" in req.full_url:
+            return _FakeResp({"token": "T"})
+        hdrs = email.message.Message()
+        hdrs["WWW-Authenticate"] = (
+            'Bearer realm="https://auth.docker.io/token",'
+            'service="registry.docker.io"')
+        raise urllib.error.HTTPError(final_url, 401, "Unauthorized", hdrs,
+                                     None)
+    return fake_open
+
+
+def test_a_token_is_for_the_host_the_probe_was_redirected_to(monkeypatch):
+    _patch_opener(monkeypatch, _front_end(_HUB_ORIGIN))
+    monkeypatch.delenv("PD_DOCKER_AUTH", raising=False)
+    auth, base = transport.get_auth_token("n8nio/n8n",
+                                          registry="docker.n8n.io")
+    # Requests still go to the registry that was named: only it knows how
+    # its repositories map to those of the one behind it.
+    assert (auth, base) == ("Bearer T", "https://docker.n8n.io")
+    assert isinstance(auth, transport.DelegatedAuth)
+    assert auth.origin == _HUB_ORIGIN
+
+
+@pytest.mark.parametrize("final_url", [
+    "https://reg.example/v2/",
+    "https://reg.example:443/v2",
+])
+def test_a_token_the_registry_asked_for_is_its_own(monkeypatch, final_url):
+    _patch_opener(monkeypatch, _front_end(final_url))
+    monkeypatch.delenv("PD_DOCKER_AUTH", raising=False)
+    auth, _base = transport.get_auth_token("x/y", registry="reg.example")
+    assert auth == "Bearer T"
+    assert not isinstance(auth, transport.DelegatedAuth)
 
 
 # ----- challenges other than a Bearer realm --------------------------------
