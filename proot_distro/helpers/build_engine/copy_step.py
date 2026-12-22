@@ -442,6 +442,7 @@ def _do_copy_or_add(engine, instr, allow_url, auto_extract):
         {"digest": digest, "size": size, "diff_id": diff_id}
     )
     stage.parent_layer_digest = digest
+    engine.leave_out(instr, file_map)
 
 
 def _pull_throwaway_image(engine, image_ref):

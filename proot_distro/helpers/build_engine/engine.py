@@ -33,13 +33,14 @@ import re
 from proot_distro import dirfd
 from proot_distro.execenv import is_exportable, is_host_exec_var
 from proot_distro.arch import get_device_cpu_arch
-from proot_distro.message import C, log_info
+from proot_distro.message import C, log_info, quote_path, warn
 from proot_distro.helpers.docker import (
     ARCH_TO_DOCKER, InvalidReference, apply_layer, manifest_config_digest,
     open_required_layer, parse_reference, pull_image,
 )
 from proot_distro.helpers.dockerfile import expand_vars
 from proot_distro.helpers.rootfs import write_hosts, write_resolv_conf
+from proot_distro.helpers.whiteouts import outermost_unstorable
 from proot_distro.helpers.build_engine.constants import (
     EXPANDS_VARS, PREDEFINED_ARGS,
 )
@@ -52,6 +53,10 @@ from proot_distro.helpers.build_engine.stage import Stage
 
 _FROM_RE = re.compile(r"^\s*(\S+)(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE)
 _FROM_AS_RE = re.compile(r"\s+AS\s+(\S+)\s*$", re.IGNORECASE)
+
+# How much of the files a step's layer cannot hold one warning names.
+_LEFT_OUT_NAMES = 5
+_LEFT_OUT_NAME_LEN = 200
 
 
 
@@ -399,6 +404,34 @@ class BuildEngine:
         if self.quiet:
             return
         log_info(text)
+
+    def leave_out(self, instr, paths):
+        """Account for what of *paths* the layer of *instr* cannot hold.
+
+        *paths* is what the instruction wrote. Files whose name deletes
+        in a layer (helpers/whiteouts.py) are in the stage's rootfs, where
+        later steps and `COPY --from` find them, but the layer writers
+        passed them over. The user hears which ones, and the stage is
+        marked as holding more than its layers do.
+        """
+        left_out = outermost_unstorable(paths)
+        if not left_out:
+            return
+        self.current.layers_exact = False
+        names = []
+        for path in left_out[:_LEFT_OUT_NAMES]:
+            name = quote_path(path)
+            if len(name) > _LEFT_OUT_NAME_LEN:
+                half = _LEFT_OUT_NAME_LEN // 2
+                name = f"{name[:half]}...{name[-half:]}"
+            names.append(f"'{name}'")
+        listed = ", ".join(names)
+        if len(left_out) > len(names):
+            listed += f" and {len(left_out) - len(names)} more"
+        warn(f"{instr['name']} at line {instr['lineno']}: left out of the "
+             f"image: {listed}. An image cannot hold a file whose name "
+             f"starts with '.wh.', because such a name deletes files. Later "
+             f"steps of this build stage can still use it.")
 
     # ----- dispatcher + history -------------------------------------------
 

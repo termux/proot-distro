@@ -285,6 +285,10 @@ pd.push("myuser/myapp:1")
 Build arguments are visible to `RUN` steps and may end up in the image
 history. Do not pass secrets as build arguments.
 
+An image cannot hold a file whose name starts with `.wh.`. A build that makes
+one leaves it out of the image and still succeeds. A warning event names the
+instruction and the files.
+
 ## Running commands
 
 `start` opens a login session. `run` runs the image's Entrypoint and Cmd.

@@ -101,6 +101,9 @@ from proot_distro.operation_errors import IntegrityFailure
 from proot_distro.compress import (
     require_read_support, require_read_support_fd,
 )
+from proot_distro.helpers.whiteouts import (
+    OPAQUE_WHITEOUT, WHITEOUT_PREFIX, is_whiteout,
+)
 from proot_distro.progress import ByteCounter, clear_bar, draw_bytes_bar
 
 
@@ -396,7 +399,7 @@ def _process_member(member, tf, rootfs_fd, parents, *, strip,
         return
     name = rel_parts[-1]
 
-    if handle_whiteouts and _is_whiteout(name):
+    if handle_whiteouts and is_whiteout(name):
         # No parent is created for a whiteout: it only ever removes, and
         # a directory that is not there has nothing in it to remove.
         try:
@@ -445,11 +448,6 @@ def _process_member(member, tf, rootfs_fd, parents, *, strip,
         _write_regular(parent_fd, name, member, tf)
 
 
-def _is_whiteout(name: str) -> bool:
-    """True when *name* is an OCI whiteout marker rather than an entry."""
-    return name == ".wh..wh..opq" or name.startswith(".wh.")
-
-
 def _apply_whiteout(parent_fd, basename) -> None:
     """Apply the OCI whiteout *basename* inside the directory parent_fd.
 
@@ -457,7 +455,7 @@ def _apply_whiteout(parent_fd, basename) -> None:
     resolved parent was walked to, so a whiteout cannot be aimed at
     anything the walk did not open itself.
     """
-    if basename == ".wh..wh..opq":
+    if basename == OPAQUE_WHITEOUT:
         # Opaque whiteout: clear everything inside the parent dir.
         try:
             entries = dirfd.listdir_at(parent_fd)
@@ -466,7 +464,7 @@ def _apply_whiteout(parent_fd, basename) -> None:
         for entry in entries:
             dirfd.rmtree_at(parent_fd, entry, force=True)
         return
-    if basename.startswith(".wh."):
+    if is_whiteout(basename):
         # Regular whiteout: delete the named sibling. What is deleted is
         # the part after the prefix, and it has to name a sibling: `.wh...`
         # slices to '..', which os.path.join left in the path and the
@@ -481,7 +479,7 @@ def _apply_whiteout(parent_fd, basename) -> None:
         # called `.wh.*` is not one to write into the rootfs either.
         # Naming the entry as (dir_fd, target) makes this structural: a
         # component of a path is not something rmtree_at can be handed.
-        target = basename[4:]
+        target = basename[len(WHITEOUT_PREFIX):]
         if target not in ("", os.curdir, os.pardir):
             dirfd.rmtree_at(parent_fd, target, force=True)
 

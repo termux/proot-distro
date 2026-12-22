@@ -239,6 +239,7 @@ Session implementation is split by concern:
 | `helpers/layer_diff.py` | Snapshot the rootfs before and after a RUN, diff, write a gzipped OCI layer with whiteouts. `layer_stream()` is the hash + gzip + hash pipeline, used by `layer_spool.py` too. |
 | `helpers/layer_spool.py` | The layer of a `backup --type oci` image in an unnamed temporary file, until its digest is known and the archive around it can be written. Hashed again on the way into the archive. |
 | `helpers/build_cache.py` | Recipe-hash index so unchanged steps replay a cached layer. |
+| `helpers/whiteouts.py` | The file names that delete in an image layer (`.wh.*`), for the extractor and for every layer writer. No layer can hold a file named that way, so none is packed: `backup --type oci` and `BuildEngine.leave_out()` name what stayed behind. |
 | `helpers/oci_writer.py` | Final `build` outputs: manifest cache entry plus atomic path or sequential stream OCI tarballs. `write_image_layout()` writes the archive members for `backup --type oci` as well. |
 | `helpers/tar_extract.py` | The single streaming tar -> rootfs extractor, used for layers and plain tarballs. |
 | `helpers/tar_pack.py` | `add_file_member()`: the one way a file's bytes become a tar member. It always writes the size the header states, pads a file that shrinks or fails mid-read with zeros, and returns the shortfall. `backup` warns about it, a build layer fails. Errors writing the archive propagate. |
@@ -343,7 +344,9 @@ roots in both places whose process is gone and whose lock is free; a
 first interrupt during the final removal lets it finish. `BuildEngine` makes one `Stage` per FROM in it. Each instruction becomes a
 history entry and, if it changes files, a layer. RUN looks up the recipe hash
 in `build_cache`; on a miss it snapshots, runs under proot, snapshots again,
-and `layer_diff` writes the layer. A step is over when nothing of it runs:
+and `layer_diff` writes the layer. A stage whose rootfs holds a file no layer
+can (`Stage.layers_exact`, see `helpers/whiteouts.py`) skips that cache from
+then on, both ways. A step is over when nothing of it runs:
 leftovers are stopped first, and proot is ended last with SIGQUIT, never
 SIGKILL first, because a SIGKILLed proot leaves its tracees running
 untraced. Its parent-death signal is that same SIGQUIT, so a step does

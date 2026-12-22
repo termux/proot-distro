@@ -240,7 +240,12 @@ def discard_index():
 
 
 def record(recipe_hash, layer_digest, diff_id, size, image_config_patch=None):
-    """Record a build-cache entry."""
+    """Record a build-cache entry.
+
+    `whiteouts_checked` says that the layer deletes only what the step
+    deleted (layer_diff.has_stray_whiteout). Entries of version 5.12.0
+    and older do not have it.
+    """
     # Lock around the full read-modify-write so concurrent builds don't
     # clobber each other's records.
     with _index_lock():
@@ -251,6 +256,7 @@ def record(recipe_hash, layer_digest, diff_id, size, image_config_patch=None):
             "diff_id": diff_id,
             "size": size,
             "image_config_patch": image_config_patch or {},
+            "whiteouts_checked": True,
             "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         _save_index(data)

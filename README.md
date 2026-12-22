@@ -639,6 +639,14 @@ behave subtly differently from a `docker build`. Multi-platform
 manifest lists are not produced — build once per target architecture
 and use `--tag` to keep them distinct.
 
+An image cannot hold a file whose name starts with `.wh.`. In an image,
+such a name deletes the file next to it. `build` leaves these files out
+and prints a warning that names them:
+
+- Later steps of the same stage and `COPY --from` can still use them.
+- A stage that starts `FROM` that stage does not have them.
+- `RUN` steps that follow in the stage are not cached.
+
 ---
 
 ### `push` — Push a built image to a registry

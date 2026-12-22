@@ -96,6 +96,7 @@ from proot_distro.guestfile import MAX_ID_FILE_BYTES
 from proot_distro.helpers.layer_spool import LayerSpool
 from proot_distro.helpers.oci_writer import write_image_layout
 from proot_distro.helpers.tar_pack import add_file_member
+from proot_distro.helpers.whiteouts import cannot_be_stored, is_whiteout
 from proot_distro.l2s import (
     is_l2s_target, open_l2s_backing, resolve_l2s_target,
 )
@@ -1089,9 +1090,9 @@ def _run_backup(
         progress = _Progress(total_size, container_name)
 
         def _archive(dir_fd, name, arc, path, st) -> None:
-            if image_ref is not None and "/.wh." in f"/{arc}":
+            if image_ref is not None and cannot_be_stored(arc):
                 # What is below a directory named that way goes with it.
-                if backup_image.is_whiteout(name):
+                if is_whiteout(name):
                     _warn_entry(context, arc,
                                 "has a name that deletes files in an "
                                 "image instead of adding one; it is "

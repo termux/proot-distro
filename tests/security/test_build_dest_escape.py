@@ -32,6 +32,7 @@ def engine(tmp_path):
                   target_arch_pd="x86_64")
     eng = SimpleNamespace(
         current=stage, tmp_root=str(tmp_root), user_build_args={},
+        leave_out=lambda _instr, _paths: None,
         global_args={}, declared_global=set(),
     )
     return eng, rootfs, outside

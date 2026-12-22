@@ -34,6 +34,7 @@
 #                      whiteout support and strip-count parameter.
 #   tar_pack.py      — file -> archive member, always exactly the size
 #                      its header states (backup and layer writers).
+#   whiteouts.py     — file names that delete in an image layer.
 #
 # Keeping these in a sub-package avoids the alternative of coupling
 # command modules to each other for shared low-level routines.

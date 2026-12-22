@@ -90,7 +90,7 @@ from proot_distro.helpers.docker import (
     apply_layer, layer_cache_path, open_verified_layer,
 )
 from proot_distro.helpers.layer_diff import (
-    diff_snapshots, snapshot, write_layer_tar,
+    diff_snapshots, has_stray_whiteout, snapshot, write_layer_tar,
 )
 
 
@@ -101,6 +101,11 @@ def do_run(engine, instr):
     layer and skips proot entirely. On a miss, snapshot the rootfs,
     exec under proot, snapshot again, pack the delta into a gzipped
     OCI layer, and record the (recipe-hash → layer) entry.
+
+    A stage whose layers do not hold all of its rootfs does neither (see
+    Stage.layers_exact): the parent digest in the recipe would vouch for
+    files it knows nothing about. The step that brought it there is not
+    recorded either, so the next build runs it, and warns, again.
     """
     stage = engine.current
 
@@ -135,16 +140,10 @@ def do_run(engine, instr):
     recipe = compute_recipe_hash(
         stage.parent_layer_digest, instr, extra_inputs=extra
     )
-    if not engine.no_cache:
+    if not engine.no_cache and stage.layers_exact:
         hit = cache_lookup(recipe)
         if hit is not None:
-            # A recorded layer whose blob no longer hashes to its digest
-            # is not a cache hit: the step is re-run instead, which
-            # publishes its layer and records the step again.
-            try:
-                cached_fd = open_verified_layer(hit["layer_digest"])
-            except RuntimeError:
-                cached_fd = None
+            cached_fd = _open_recorded_layer(recipe, hit)
             if cached_fd is not None:
                 try:
                     rootfs_fd = _rootfs_fd(stage)
@@ -202,7 +201,40 @@ def do_run(engine, instr):
         {"digest": digest, "size": size, "diff_id": diff_id}
     )
     stage.parent_layer_digest = digest
-    cache_record(recipe, digest, diff_id, size, {})
+    engine.leave_out(instr, paths_to_pack)
+    if stage.layers_exact:
+        cache_record(recipe, digest, diff_id, size, {})
+
+
+def _open_recorded_layer(recipe, hit):
+    """A descriptor on the layer *hit* records, or None to run the step.
+
+    A recorded layer whose blob no longer hashes to its digest is not a
+    cache hit: the step is re-run instead, which publishes its layer and
+    records the step again. Neither is one an earlier version packed a
+    `.wh.*` file into. An entry that does not say it is free of those is
+    read through once, and recorded anew when it is.
+    """
+    try:
+        cached_fd = open_verified_layer(hit["layer_digest"])
+    except RuntimeError:
+        return None
+    if cached_fd is None or hit.get("whiteouts_checked") is True:
+        return cached_fd
+    usable = False
+    try:
+        usable = not has_stray_whiteout(cached_fd)
+    finally:
+        if not usable:
+            os.close(cached_fd)
+    if not usable:
+        return None
+    try:
+        cache_record(recipe, hit["layer_digest"], hit["diff_id"],
+                     hit["size"], {})
+    except OSError:
+        pass    # Only means the layer is read through again next time.
+    return cached_fd
 
 
 def _rootfs_fd(stage):

@@ -79,9 +79,6 @@ _LOCAL_REGISTRY = "localhost"
 _SNIPPETS = frozenset(f"etc/profile.d/{name}" for name in PROFILE_SNIPPETS)
 _ID_FILES = {f"etc/{name}": name for name in ID_FILE_NAMES}
 
-# An image layer deletes with a file of this name prefix (OCI "whiteouts").
-_WHITEOUT_PREFIX = ".wh."
-
 _VARIANT_RE = re.compile(r"v[0-9]{1,2}")
 
 
@@ -110,15 +107,6 @@ def content_filter(arcname: str):
     if name is None:
         return None
     return functools.partial(strip_android_ids, name)
-
-
-def is_whiteout(name: str) -> bool:
-    """True for a file name that deletes in a layer instead of adding.
-
-    `.wh.passwd` removes the `passwd` beside it when the layer is applied,
-    so a file really called that cannot be stored in one.
-    """
-    return name.startswith(_WHITEOUT_PREFIX)
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +312,5 @@ __all__ = (
     "default_image_name",
     "image_name",
     "is_left_out",
-    "is_whiteout",
     "read_settings",
 )

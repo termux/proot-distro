@@ -30,7 +30,9 @@ def _workdir_engine(tmp_path):
     tmp_root.mkdir()
     stage = SimpleNamespace(rootfs_dir=str(rootfs), rootfs_fd=None,
                             workdir="/", image_config={}, index=0, layers=[])
-    return SimpleNamespace(current=stage, tmp_root=str(tmp_root)), stage, rootfs
+    engine = SimpleNamespace(current=stage, tmp_root=str(tmp_root),
+                             leave_out=lambda _instr, _paths: None)
+    return engine, stage, rootfs
 
 
 @pytest.mark.parametrize("path,expected", [

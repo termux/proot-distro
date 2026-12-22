@@ -23,6 +23,7 @@ def engine(tmp_path):
     return SimpleNamespace(
         current=stage,
         tmp_root=str(tmp_root),
+        leave_out=lambda _instr, _paths: None,
         user_build_args={},
         global_args={},
         declared_global=set(),

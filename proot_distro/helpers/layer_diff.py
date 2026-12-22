@@ -42,6 +42,10 @@
 # file that comes up short cannot misalign the stream. Here a short file
 # fails the layer (_require_whole) instead of being packed with zeros,
 # because the layer is cached and may be pushed.
+#
+# An entry whose name would delete something in a layer is never packed,
+# by either writer (helpers/whiteouts.py). The caller says which ones
+# stayed behind.
 
 import contextlib
 import errno
@@ -55,6 +59,9 @@ import zlib
 from proot_distro import dirfd
 from proot_distro.atomic import atomic_write
 from proot_distro.helpers.tar_pack import add_file_member
+from proot_distro.helpers.whiteouts import (
+    WHITEOUT_PREFIX, cannot_be_stored, is_whiteout,
+)
 from proot_distro.l2s import open_l2s_backing, resolve_l2s_target
 from proot_distro.progress import (
     clear_bar, draw_bytes_bar, progress_active,
@@ -537,11 +544,15 @@ def write_layer_tar(rootfs, paths_to_pack, deleted, out_path,
                    somewhere, and `<scratch>/stage-N/rootfs` is a name
                    whatever a RUN step left running can re-point.
 
+    Neither list may add a name that deletes in a layer, so entries
+    cannot_be_stored() is true for are passed over in both.
+
     Returns (digest, size, diff_id) where digest is "sha256:<hex>" of
     the gzipped bytes, size is the gzipped byte count, and diff_id is
     "sha256:<hex>" of the uncompressed tar bytes.
     """
-    sorted_paths = sorted(paths_to_pack)
+    sorted_paths = sorted(p for p in paths_to_pack if not cannot_be_stored(p))
+    deleted = [p for p in deleted if not cannot_be_stored(p)]
     try:
         parents = _ParentFds(rootfs, rootfs_fd=rootfs_fd)
     except OSError:
@@ -608,14 +619,17 @@ def write_files_layer(file_map, out_path):
     MapSources). The progress denominator is the size each "file" entry
     recorded when it was enumerated, so the pack stats nothing by name
     on the way in either.
+
+    An entry cannot_be_stored() is true for is passed over. The directories
+    above it are still packed, because the instruction made them.
     """
     sorted_items = sorted(file_map.items())
 
     # Pre-computed for the progress bar from what the enumeration saw.
     total = sum(
         entry.get("size", 0)
-        for _arcname, entry in sorted_items
-        if entry.get("kind") == "file"
+        for arcname, entry in sorted_items
+        if entry.get("kind") == "file" and not cannot_be_stored(arcname)
     )
 
     def _populate(tf):
@@ -629,6 +643,8 @@ def write_files_layer(file_map, out_path):
             if parts is None:
                 continue
             for k in range(1, len(parts)):
+                if is_whiteout(parts[k - 1]):
+                    break
                 dpath = "/".join(parts[:k])
                 if dpath not in seen_dirs:
                     seen_dirs.add(dpath)
@@ -639,11 +655,41 @@ def write_files_layer(file_map, out_path):
                     tf.addfile(dinfo)
         with MapSources() as sources:
             for arcname, entry in sorted_items:
-                if layer_path_parts(arcname) is None:
+                if (layer_path_parts(arcname) is None
+                        or cannot_be_stored(arcname)):
                     continue
                 _add_file_map_entry(tf, arcname, entry, sources)
 
     return _pack_stream(out_path, total, _populate)
+
+
+def has_stray_whiteout(layer_fd):
+    """True when a layer this program packed deletes what it should not.
+
+    Up to version 5.12.0 a RUN step's `.wh.*` files were packed as they
+    were, and those layers can still be in the build cache. The whiteouts
+    _add_whiteout() writes are told from such files by their form: empty,
+    dated to the epoch, and naming something a layer can hold. A layer
+    that cannot be read counts as one to rebuild.
+
+    The descriptor is the caller's; the position is left anywhere.
+    """
+    os.lseek(layer_fd, 0, os.SEEK_SET)
+    try:
+        with open(layer_fd, "rb", closefd=False) as fh, \
+                tarfile.open(fileobj=fh, mode="r|gz") as tf:
+            for member in tf:
+                if not cannot_be_stored(member.name):
+                    continue
+                parent, _, name = member.name.rpartition("/")
+                if (cannot_be_stored(parent)
+                        or is_whiteout(name[len(WHITEOUT_PREFIX):])
+                        or not member.isreg()
+                        or member.size or member.mtime):
+                    return True
+    except (OSError, EOFError, tarfile.TarError, zlib.error):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------

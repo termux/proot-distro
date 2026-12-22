@@ -76,6 +76,12 @@ class Stage:
     cache is keyed on what a step can read, so a value that differed
     between two builds of one Dockerfile would either replay a stale
     layer or rebuild everything on a retag.
+
+    *layers_exact* is False once the rootfs holds something the layers do
+    not (BuildEngine.leave_out). The digest of the last layer then no
+    longer says what a RUN step can read, so the stage's later steps
+    neither use the build cache nor add to it. A stage built `FROM` this
+    one starts out exact again: its rootfs comes from the layers.
     """
 
     __slots__ = (
@@ -83,7 +89,7 @@ class Stage:
         "image_config", "layers",
         "parent_layer_digest", "env", "args", "declared_args",
         "workdir", "user", "shell", "target_arch_pd",
-        "base_ref", "base_image_id",
+        "base_ref", "base_image_id", "layers_exact",
     )
 
     def __init__(self, index, name, rootfs_dir, target_arch_pd,
@@ -105,6 +111,7 @@ class Stage:
         self.target_arch_pd = target_arch_pd
         self.base_ref = ""
         self.base_image_id = ""
+        self.layers_exact = True
 
     def close(self):
         """Release the two descriptors. Idempotent."""

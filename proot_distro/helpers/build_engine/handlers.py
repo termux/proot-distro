@@ -260,6 +260,7 @@ def do_workdir(engine, instr):
         {"digest": digest, "size": size, "diff_id": diff_id}
     )
     engine.current.parent_layer_digest = digest
+    engine.leave_out(instr, file_map)
 
 
 def do_cmd(engine, instr):

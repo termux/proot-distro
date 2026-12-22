@@ -156,7 +156,8 @@ def test_copy_from_a_pinned_stage_reads_the_pinned_inode(staged):
 def test_workdir_creates_inside_the_pinned_inode(staged, tmp_path):
     stage, rootfs, decoy = staged
     moved = _repoint(rootfs, decoy)
-    engine = SimpleNamespace(current=stage, tmp_root=str(tmp_path))
+    engine = SimpleNamespace(current=stage, tmp_root=str(tmp_path),
+                             leave_out=lambda _instr, _paths: None)
 
     handlers.do_workdir(engine, {
         "name": "WORKDIR", "value": "/srv/app", "exec_form": False,
