@@ -177,11 +177,21 @@ For a path, compression is chosen from the file name. For a stream, the
 default is no compression. Pass `"gzip"`, `"bzip2"`, `"xz"` or `"zstd"`
 explicitly when you want it.
 
-A container can be backed up while its sessions run. A file that gets
-shorter while it is read, or cannot be read to the end, produces a warning
-event naming it (`phase="archive"`, `resource` is its archive path). Its
-copy ends in zeros, and the rest of the archive is complete. The backup
-still succeeds.
+A container can be backed up while its sessions run. A problem with one file
+does not stop the backup: the call still succeeds, and the rest of the archive
+is complete. Each problem is reported as a warning event naming the file:
+
+* An entry that cannot be read, or was removed during the backup, is missing
+  from the archive. For a directory, its contents are.
+* A file that grew while it was read is cut off at its earlier size. One that
+  got shorter, or could not be read to the end, ends in zeros. One changed in
+  place may mix old and new content.
+
+These events have `phase="archive"` and the entry's archive path as
+`resource` (the container name if that path is over 4096 bytes long). After
+them comes one more warning about the container, with their number. To treat
+an inexact backup as a failure, check for warnings in your `event_handler`.
+The command line does that: it exits with status 1.
 
 A restore, like an install, builds the container aside and creates it only
 once it is complete, so a restore or an install that fails, is cancelled or is

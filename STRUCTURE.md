@@ -171,7 +171,7 @@ signalling, and descriptor-pinned login/run preparation are migrated.
 | `operations/inventory.py` | Shared immutable container, cached-image, and live-session inventories. |
 | `operations/copy.py` | Descriptor-pinned copy and move services, including secure cross-device fallback. |
 | `operations/sync.py` | Descriptor-pinned mirroring, metadata comparison, progress, and optional pruning. |
-| `operations/backup.py` | Descriptor-safe container archive creation with atomic path publication and stream output. |
+| `operations/backup.py` | Descriptor-safe container archive creation with atomic path publication and stream output. An entry that cannot be read, or that is written to while it is read, is warned about and the archive finished without it or with an inexact copy; `ArchiveBackup.warnings` counts the warnings. |
 | `operations/restore.py`; a failure names its cause (a damaged archive is `IntegrityFailure`; an unreadable archive or an unwritable container is `OperationFailure`), and one that removed the old container carries how to get it back (`attach_recovery`). | Validated single-container archive extraction with deferred destructive commit; the container is built in a staging directory and renamed onto its name only when complete, and an existing one is removed completely first.; a failure names its cause (a damaged archive is `IntegrityFailure`; an unreadable archive or an unwritable container is `OperationFailure`), and one that removed the old container carries how to get it back (`attach_recovery`). |
 | `operations/install.py` | Local archive, URL, and OCI installation with rootfs fixups, built in a staging directory and renamed onto the name only when complete. |
 | `operations/install_local.py` | Secure plain-rootfs and local OCI-layout detection, validation, and extraction. |
@@ -202,7 +202,7 @@ what the command takes (see `locking.py`).
 | `run` | `run.py` | Adapt CLI arguments to shared OCI Entrypoint/Cmd preparation. | shared |
 | `list` (`li`, `ls`) | `list.py` | Installed containers, or `--image` for cached images. | none |
 | `search` (`s`, `se`) | `search.py` | Docker Hub repository search (presentation only). | none |
-| `backup` (`bak`, `bkp`) | `backup.py` | Tar a container, optionally compressed. | shared |
+| `backup` (`bak`, `bkp`) | `backup.py` | Tar a container, optionally compressed. Exits with status 1 after warnings too. | shared |
 | `restore` | `restore.py` | Recreate a container from a backup. | exclusive |
 | `copy` (`cp`) | `copy.py` | Copy/move between host and containers. | shared on source, exclusive on destination |
 | `sync` | `sync.py` | Mirror a tree (size+mtime or CRC32), optional `--delete`. | same as `copy` |

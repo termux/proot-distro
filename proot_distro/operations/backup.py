@@ -54,8 +54,20 @@
 # header states and pads a short file with zeros. The archive stays aligned,
 # and the file is named in a warning. Catching tarfile's own "unexpected end
 # of data" after the header was out lost every later member with no error.
+#
+# A problem with one entry does not end the backup, and does not go unsaid.
+# What cannot be read is left out and named in a warning. A file written to
+# while it was being read is named too, since its copy is not what the file
+# held. The archive is finished either way. The warnings are counted on
+# their way out (_WarningLog) rather than where they are raised, so there is
+# no way to give one without it showing in ArchiveBackup.warnings, which is
+# what makes the command exit non-zero. What still ends the backup is an
+# archive that cannot be written, and a directory moved while the walk is so
+# far down in it that the way back up is lost (dirfd.Levels).
 
 import contextlib
+import dataclasses
+import errno
 import os
 import stat
 import tarfile
@@ -66,8 +78,12 @@ from proot_distro.compress import (
     ZSTD_AVAILABLE, open_tar_writer, unavailable_msg, unsupported_msg,
 )
 from proot_distro.helpers.tar_pack import add_file_member
-from proot_distro.l2s import open_l2s_backing, resolve_l2s_target
-from proot_distro.message import quote_error, quote_path
+from proot_distro.l2s import (
+    is_l2s_target, open_l2s_backing, resolve_l2s_target,
+)
+from proot_distro.message import (
+    quote_error, quote_path, tty_safe_for_writes,
+)
 from proot_distro.operation_errors import (
     AlreadyExistsFailure,
     NotFoundFailure,
@@ -115,6 +131,44 @@ _COMPRESSION_ARG_MAP = {
     'none':  '',
 }
 
+# Longest archive path, in bytes, that goes out whole in a warning: Linux's
+# own PATH_MAX. The walk reaches entries far below that (each is opened off
+# its parent's descriptor), and how deep they sit is the guest's choice. An
+# event frame of the API is bounded, and one its path alone overflowed would
+# end the backup over a warning.
+_PATH_SHOWN_MAX = 4096
+
+
+class _WarningLog:
+    """The event emitter of one backup: passes events on, counts warnings.
+
+    A warning given while another program holds the terminal (the
+    passphrase prompt of `backup box | gpg -c`) would be dropped, as
+    message.msg() drops everything then. Progress can be, but a warning is
+    the only word of a file that is not in the archive, so it is kept and
+    given with the next one, or by flush() at the end.
+    """
+
+    def __init__(self, emit) -> None:
+        self._emit = emit
+        self._held = []
+        self.count = 0
+
+    def __call__(self, kind, message, phase, resource) -> None:
+        if kind != "warning":
+            self._emit(kind, message, phase, resource)
+            return
+        self.count += 1
+        self._held.append((kind, message, phase, resource))
+        if tty_safe_for_writes():
+            self.flush()
+
+    def flush(self) -> None:
+        """Give every warning still held."""
+        held, self._held = self._held, []
+        for event in held:
+            self._emit(*event)
+
 
 def _compression_mode(filename: str) -> str:
     """Return the tarfile compression suffix for *filename*'s extension.
@@ -136,15 +190,31 @@ def _compression_mode(filename: str) -> str:
     return ''
 
 
-def _listing(dir_fd: int) -> list:
-    """Sorted entry names of the directory dir_fd refers to; [] on failure."""
+def _ignore_missed(_arcname, _exc, _contents) -> None:
+    """The *missed* of a pass that leaves reporting to the archiving one."""
+
+
+def _open_level(parent_fd, name, arcname, missed):
+    """Open the directory *name* for the walk: (fd, sorted names) or None.
+
+    None when it could not be opened or listed, which *missed* was told.
+    """
     try:
-        return dirfd.listdir_at(dir_fd)
-    except OSError:
-        return []
+        fd = dirfd.opendir_at(parent_fd, name)
+    except OSError as exc:
+        missed(arcname, exc, True)
+        return None
+    try:
+        names = dirfd.listdir_at(fd)
+    except OSError as exc:
+        os.close(fd)
+        missed(arcname, exc, True)
+        return None
+    return fd, names
 
 
-def _walk_tree(parent_fd, name, arcname, path, visit, skip=()):
+def _walk_tree(parent_fd, name, arcname, path, visit, skip=(),
+               missed=_ignore_missed):
     """Visit *name* under parent_fd and everything below it, depth first.
 
     ``visit(dir_fd, entry, arcname, path, st)`` is called for the entry
@@ -168,20 +238,26 @@ def _walk_tree(parent_fd, name, arcname, path, visit, skip=()):
 
     *skip* names entries left out at the top level only — proot's `.l2s/`
     store, whose files are inlined into the symlinks that refer to them.
+
+    ``missed(arcname, exc, contents)`` is called for what the walk could
+    not reach, and the walk goes on: an entry that cannot be stat'ed, never
+    visited, or with *contents* true a directory that was visited but whose
+    contents cannot be read.
     """
     try:
         st = dirfd.lstat_at(parent_fd, name)
-    except OSError:
+    except OSError as exc:
+        missed(arcname, exc, False)
         return
     visit(parent_fd, name, arcname, path, st)
     if not stat.S_ISDIR(st.st_mode):
         return
-    try:
-        fd = dirfd.opendir_at(parent_fd, name)
-    except OSError:
+    level = _open_level(parent_fd, name, arcname, missed)
+    if level is None:
         return
 
-    pending = [n for n in _listing(fd) if n not in skip]
+    fd, names = level
+    pending = [n for n in names if n not in skip]
     pending.reverse()
     # Frame layout: [fd, None, arcname, path, pending, owned] — the two
     # descriptor slots first and `owned` last, so close_frames() unwinds it.
@@ -199,16 +275,16 @@ def _walk_tree(parent_fd, name, arcname, path, visit, skip=()):
             child_path = os.path.join(dir_path, child)
             try:
                 cst = dirfd.lstat_at(fd, child)
-            except OSError:
+            except OSError as exc:
+                missed(child_arc, exc, False)
                 continue
             visit(fd, child, child_arc, child_path, cst)
             if not stat.S_ISDIR(cst.st_mode):
                 continue
-            try:
-                sub = dirfd.opendir_at(fd, child)
-            except OSError:
+            level = _open_level(fd, child, child_arc, missed)
+            if level is None:
                 continue
-            names = _listing(sub)
+            sub, names = level
             names.reverse()
             levels.push([sub, None, child_arc, child_path, names, True])
     except BaseException:
@@ -217,7 +293,7 @@ def _walk_tree(parent_fd, name, arcname, path, visit, skip=()):
 
 
 def _each_entry(container_fd, container_name, rootfs_dir, manifest_path,
-                visit):
+                visit, missed=_ignore_missed):
     """Call *visit* for manifest.json, then for every entry of the rootfs.
 
     Both live directly under the container directory, and *container_fd*
@@ -229,51 +305,112 @@ def _each_entry(container_fd, container_name, rootfs_dir, manifest_path,
     shared lock, so a live session could re-point it between the
     installed check and any of them and have the pass run against a host
     directory of its choosing.
+
+    *missed* is _walk_tree()'s, and hears of a manifest left out as well.
     """
     manifest_name = os.path.basename(manifest_path)
     rootfs_name = os.path.basename(rootfs_dir)
     # manifest.json is optional (legacy containers have none) and is
-    # only ever a plain file; anything else under that name is skipped
+    # only ever a plain file; anything else under that name is left out
     # rather than followed.
+    manifest_arc = os.path.join(container_name, manifest_name)
     try:
         mst = dirfd.lstat_at(container_fd, manifest_name)
-    except OSError:
-        mst = None
-    if mst is not None and stat.S_ISREG(mst.st_mode):
-        visit(container_fd, manifest_name,
-              os.path.join(container_name, manifest_name),
-              manifest_path, mst)
+        if not stat.S_ISREG(mst.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        missed(manifest_arc, exc, False)
+    else:
+        visit(container_fd, manifest_name, manifest_arc, manifest_path, mst)
     _walk_tree(container_fd, rootfs_name,
                os.path.join(container_name, rootfs_name), rootfs_dir,
-               visit, skip=(".l2s",))
+               visit, skip=(".l2s",), missed=missed)
 
 
-def _warn_short(context, arcname: str, short) -> None:
-    """Say that *arcname*'s copy in the archive ends in zeros.
+def _warn_entry(context, arcname: str, problem: str) -> None:
+    """Warn that '*arcname*' *problem*, naming it so that it can be shown.
 
-    *short* is what add_file_member() returned for it. The member stays
-    in the archive at its stated size, so everything after it is intact.
-    Only this one file is damaged, and the user hears which one it is.
+    The arcname carries names the guest chose, so it is quoted: an ESC in
+    one repaints the terminal. A path longer than _PATH_SHOWN_MAX is cut in
+    its middle, and the event is then about the container.
     """
-    if short is None:
-        return
-    # The arcname carries names the guest chose; an ESC in one repaints
-    # the terminal.
     where = quote_path(arcname)
-    if short.error is not None:
-        reason = (
-            f"could not be read to the end ({quote_error(short.error)})"
-        )
-    else:
-        reason = "shrank while it was being archived"
-    # Mid-archive, so the bar is likely on screen. The next entry draws it
-    # again.
-    clear_bar()
+    resource = arcname
+    if len(where) > _PATH_SHOWN_MAX:
+        quarter = _PATH_SHOWN_MAX // 4
+        where = f"{where[:quarter]}...{where[-quarter:]}"
+    if len(os.fsencode(arcname)) > _PATH_SHOWN_MAX:
+        resource = arcname.split(os.sep, 1)[0]
     context.warning(
-        f"'{where}' {reason}; its last {short.missing} byte(s) in the "
-        f"archive are zeros.",
-        phase="archive", resource=arcname,
+        f"'{where}' {problem}", phase="archive", resource=resource,
     )
+
+
+def _warn_missed(context, arcname: str, exc: OSError,
+                 contents: bool = False) -> None:
+    """Say that *arcname*, or a directory's *contents*, is not archived."""
+    if isinstance(exc, FileNotFoundError):
+        reason = "was removed during the backup"
+    elif dirfd.is_refusal(exc):
+        # An O_NOFOLLOW open of what the walk's lstat, a moment before,
+        # saw as a file or a directory.
+        reason = "was replaced by another kind of file during the backup"
+    else:
+        reason = f"cannot be read ({quote_error(exc)})"
+    what = "its contents are" if contents else "it is"
+    _warn_entry(context, arcname,
+                f"{reason}; {what} missing from the archive.")
+
+
+def _warn_inexact(context, arcname: str, info, short, before, fd) -> None:
+    """Say how *arcname*'s copy in the archive differs from the file, if so.
+
+    Called once the member *info* is written. The archive is intact in
+    every case. Only this one file's copy is not what the file held, and
+    the user hears which one it is and why.
+
+    *short* is what add_file_member() returned: the file supplied fewer
+    bytes than the header states and the rest are zeros. Otherwise the
+    file is compared with *before*, the fstat taken as it was opened. One
+    that has grown past the size in the header is cut off at that size,
+    and one whose modification time moved was written to somewhere
+    between the first byte read and the last.
+
+    What was written before the file was opened, or after its last byte
+    was read, is not this: the copy is what the file held at that moment.
+    Two writes within one tick of the kernel's clock leave the same time
+    behind, so an overwrite in place that close to the open can be missed.
+    Growing cannot.
+    """
+    if short is not None:
+        if short.error is not None:
+            reason = (
+                f"could not be read to the end ({quote_error(short.error)})"
+            )
+        else:
+            reason = "shrank while it was being archived"
+        _warn_entry(context, arcname,
+                    f"{reason}; its last {short.missing} byte(s) in the "
+                    f"archive are zeros.")
+        return
+    if not info.isreg():
+        return      # a second name of a file already in the archive
+    try:
+        after = os.fstat(fd)
+    except OSError:
+        return
+    if after.st_size > info.size:
+        _warn_entry(context, arcname,
+                    f"was being written to: it grew from {info.size} to "
+                    f"{after.st_size} byte(s) while it was being archived. "
+                    f"Its copy is truncated to the first {info.size}.")
+    elif (after.st_size != info.size
+            or after.st_mtime_ns != before.st_mtime_ns):
+        _warn_entry(context, arcname,
+                    "was being written to while it was being archived; its "
+                    "copy may mix old and new content.")
 
 
 def _strip_owner(info: tarfile.TarInfo) -> None:
@@ -288,8 +425,10 @@ def _add_path(
     tf: tarfile.TarFile, dir_fd: int, name: str, arcname: str,
     path: str, st, rootfs: str, rootfs_fd: int, on_read=None,
     context=None,
-) -> None:
+) -> bool:
     """Add *name* under dir_fd to *tf* as *arcname*, stripping ownership.
+
+    Returns whether a member was written for it.
 
     Block/character devices, FIFOs, and sockets are silently skipped.
     Symlinks are stored as symlinks (not followed) unless they are
@@ -319,8 +458,11 @@ def _add_path(
     writes exactly the size the header states. A file that shrinks after
     its size is taken (a live session may truncate it, since only a shared
     lock is held), or whose read fails partway, is padded with zeros and
-    named in a warning through *context*. A file that cannot be opened
-    in the first place is left out before anything of it is written.
+    named in a warning through *context*. So is one that was written to
+    while it was read, whose copy may be cut short or mixed. An entry that
+    cannot be opened in the first place is left out before anything of it
+    is written, and named in a warning too.
+
     An error writing to *tf* is not caught: it is the archive failing.
     Swallowing it, like swallowing tarfile's own "unexpected end of data"
     for a short file, left a header with only part of its data behind.
@@ -332,13 +474,17 @@ def _add_path(
     m = st.st_mode
     if (stat.S_ISBLK(m) or stat.S_ISCHR(m)
             or stat.S_ISFIFO(m) or stat.S_ISSOCK(m)):
-        return
+        return False
 
     if stat.S_ISLNK(m):
         try:
             target = os.readlink(name, dir_fd=dir_fd)
-        except OSError:
-            return
+        except OSError as exc:
+            if exc.errno == errno.EINVAL:
+                # How readlink() says that the entry is something else now.
+                exc = OSError(errno.EINVAL, "no longer a symbolic link")
+            _warn_missed(context, arcname, exc)
+            return False
         # Detect proot link2symlink symlinks (regardless of whether their
         # intermediate is stashed in <rootfs>/.l2s/ or alongside the
         # original) and pack their backing files' content as regular
@@ -353,10 +499,15 @@ def _add_path(
             # read are two steps and backup holds only a shared lock,
             # so a live session could re-point a component in between
             # (see l2s.open_l2s_backing).
-            opened = open_l2s_backing(rootfs, l2s_path,
-                                      rootfs_fd=rootfs_fd)
-            if opened is not None:
-                cfd, cst = opened
+            try:
+                cfd, cst = open_l2s_backing(
+                    rootfs, l2s_path, rootfs_fd=rootfs_fd, raise_errors=True,
+                )
+            except OSError as exc:
+                # Missing, unreadable or non-regular: fall through and
+                # store the symlink as it is.
+                lost = f"cannot be read ({quote_error(exc)})"
+            else:
                 try:
                     info = tarfile.TarInfo(arcname)
                     info.type = tarfile.REGTYPE
@@ -366,12 +517,22 @@ def _add_path(
                     _strip_owner(info)
                     with open(cfd, 'rb', closefd=False) as fh:
                         short = add_file_member(tf, info, fh, on_read)
+                    _warn_inexact(context, arcname, info, short, cst, cfd)
                 finally:
                     os.close(cfd)
-                _warn_short(context, arcname, short)
-                return
-            # Backing file missing, unreadable or non-regular: fall
-            # through and store the symlink as-is.
+                return True
+        elif is_l2s_target(target):
+            # A stand-in leading out of the rootfs. What it leads to is
+            # not this container's to pack, so only the symlink is.
+            lost = "is outside the container"
+        else:
+            lost = None
+        if lost is not None:
+            # The store these links lead into is left out of the archive,
+            # so the symlink restores as a dangling one.
+            _warn_entry(context, arcname,
+                        f"is a hard link whose content {lost}; only the "
+                        f"link itself is in the archive.")
         info = tarfile.TarInfo(arcname)
         info.type = tarfile.SYMTYPE
         info.linkname = target
@@ -380,7 +541,7 @@ def _add_path(
         info.mtime = int(st.st_mtime)
         _strip_owner(info)
         tf.addfile(info)
-        return
+        return True
 
     if stat.S_ISDIR(m):
         info = tarfile.TarInfo(arcname)
@@ -390,15 +551,16 @@ def _add_path(
         info.mtime = int(st.st_mtime)
         _strip_owner(info)
         tf.addfile(info)
-        return
+        return True
 
     if not stat.S_ISREG(m):
-        return
+        return False
 
     try:
-        fd, _fst = dirfd.open_regular_at(dir_fd, name, os.O_RDONLY)
-    except OSError:
-        return
+        fd, before = dirfd.open_regular_at(dir_fd, name, os.O_RDONLY)
+    except OSError as exc:
+        _warn_missed(context, arcname, exc)
+        return False
     try:
         with open(fd, 'rb', closefd=False) as fh:
             # gettarinfo off the open descriptor rather than the name. It
@@ -407,17 +569,19 @@ def _add_path(
             # instead of a second copy of the content; and taking the size
             # from the fd we are about to read means the header describes
             # the very inode whose bytes follow it. Its failure (an fstat)
-            # is the one left out here: nothing of the member is written
+            # leaves only this file out: nothing of the member is written
             # yet.
             try:
                 info = tf.gettarinfo(arcname=arcname, fileobj=fh)
-            except OSError:
-                return
+            except OSError as exc:
+                _warn_missed(context, arcname, exc)
+                return False
             _strip_owner(info)
             short = add_file_member(tf, info, fh, on_read)
+        _warn_inexact(context, arcname, info, short, before, fd)
     finally:
         os.close(fd)
-    _warn_short(context, arcname, short)
+    return True
 
 
 def _relax_permissions(
@@ -446,11 +610,11 @@ def _relax_permissions(
     possible, so the file may well be one it could chmod directly; the
     rule the rest of the program follows is not to be the instrument
     either way. The count is read twice, and each read has its own job:
-    the walk's lstat is what can still name the entry in a warning --
-    a file left unreadable is one the archiving pass cannot open and
-    drops silently -- while single_link=True re-reads it off the
-    descriptor chmod_at itself opens, which is what actually refuses,
-    since an entry can gain a link between the two.
+    the walk's lstat is what can still say in a warning why the file was
+    left unreadable -- the archiving pass only finds that it is -- while
+    single_link=True re-reads it off the descriptor chmod_at itself
+    opens, which is what actually refuses, since an entry can gain a link
+    between the two.
     """
     context = context if context is not None else OperationContext()
     m = st.st_mode
@@ -466,14 +630,10 @@ def _relax_permissions(
     if mode | needed == mode:
         return
     if stat.S_ISREG(m) and st.st_nlink != 1:
-        # The arcname carries names the guest chose; an ESC in one
-        # repaints the terminal.
-        context.warning(
-            f"'{quote_path(arcname)}' is unreadable and has more than "
-            f"one hard link; leaving its permissions alone. It may be "
-            f"missing from the archive.",
-            phase="archive", resource=arcname,
-        )
+        _warn_entry(context, arcname,
+                    "is unreadable and has more than one hard link; "
+                    "leaving its permissions alone. It may be missing "
+                    "from the archive.")
         return
     dirfd.chmod_at(dir_fd, name, mode | needed,
                    single_link=stat.S_ISREG(m))
@@ -496,8 +656,13 @@ def _fix_permissions(
             dir_fd, name, arcname, path, st, context
         )
 
+    # Under the names the archive will hold, so that a warning of this pass
+    # and one of the archiving pass name the same file the same way.
+    rootfs_name = os.path.basename(rootfs_dir)
+    container_name = os.path.basename(os.path.dirname(rootfs_dir))
     _walk_tree(
-        container_fd, os.path.basename(rootfs_dir), "", rootfs_dir, relax,
+        container_fd, rootfs_name,
+        os.path.join(container_name, rootfs_name), rootfs_dir, relax,
     )
 
 
@@ -509,8 +674,15 @@ def backup_container(
     compression=None,
     context=None,
 ) -> ArchiveBackup:
-    """Archive an installed container to a path or binary stream."""
+    """Archive an installed container to a path or binary stream.
+
+    A file that cannot be read, or that is written to while it is being
+    read, is warned about and does not stop the backup. The result says how
+    many warnings there were.
+    """
     context = context if context is not None else OperationContext()
+    log = _WarningLog(context.emit)
+    context = dataclasses.replace(context, emit=log)
     if not isinstance(container_name, str) or not is_valid_name(container_name):
         raise OperationFailure(
             f"container name '{container_name}' is not valid. {NAME_RULE_HINT}"
@@ -614,18 +786,30 @@ def backup_container(
             os.close(rootfs_fd)
             os.close(container_fd)
 
+    # Before the last word, not after it. Whatever still holds the terminal
+    # by now cannot be waited for: it may be reading this very archive.
+    log.flush()
     # Only now: a file is finished once it is renamed into place.
     context.info(
         "Finished backing up.",
         phase="archive", resource=container_name,
     )
+    warnings = log.count
+    if warnings:
+        # Says why the command exits non-zero, --quiet or not.
+        context.warning(
+            f"The backup finished with {warnings} warning(s). Some files "
+            f"are missing from the archive or may not match the originals.",
+            phase="archive", resource=container_name,
+        )
+        log.flush()
 
     compression_name = {
         "": "none", "gz": "gzip", "bz2": "bzip2",
         "xz": "xz", "zst": "zstd",
     }[compression_mode]
     return ArchiveBackup(
-        container_name, output_path, compression_name, size_bytes
+        container_name, output_path, compression_name, size_bytes, warnings
     )
 
 
@@ -780,12 +964,15 @@ def _run_backup(
         with _open_sink(output, stream_output) as sink, \
                 _open_archive(sink) as tf:
             def _archive(dir_fd, name, arc, path, st) -> None:
-                _add_path(tf, dir_fd, name, arc, path, st, rootfs_dir,
-                          rootfs_fd, on_read=_on_read, context=context)
-                _on_entry(arc)
+                if _add_path(tf, dir_fd, name, arc, path, st, rootfs_dir,
+                             rootfs_fd, on_read=_on_read, context=context):
+                    _on_entry(arc)
+
+            def _missed(arc, exc, contents) -> None:
+                _warn_missed(context, arc, exc, contents)
 
             _each_entry(container_fd, container_name, rootfs_dir,
-                        manifest_path, _archive)
+                        manifest_path, _archive, _missed)
 
         clear_bar()
 

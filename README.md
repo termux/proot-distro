@@ -1245,7 +1245,7 @@ Create a TAR archive of the container. The archive contains
 | `-o`, `--output FILE` | Write to FILE instead of stdout. Refuses to overwrite an existing file. |
 | `-c`, `--compress TYPE` | Force compression: `gzip`, `bzip2`, `xz`, `zstd` (needs Python 3.14+), or `none`. Overrides extension-based detection. |
 | `-v`, `--verbose` | Log each archived file. |
-| `-q`, `--quiet` | Suppress non-error output. Mutually exclusive with `--verbose`. |
+| `-q`, `--quiet` | Show only warnings and errors. Mutually exclusive with `--verbose`. |
 
 When `--output` is given, the compression algorithm is inferred from
 the file extension (`.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`,
@@ -1267,12 +1267,27 @@ silently skipped. Symlinks to directories are stored as single entries.
 Before archiving, the rootfs permissions are fixed up so chmod-000'd
 subtrees become at least readable by the owner.
 
-You can back up a container while it is in use. Files that change during
-the backup are saved as they were when read. If a file gets shorter
-while it is read, or cannot be read to the end, `backup` prints a
-warning naming it. Its copy in the archive is completed with zeros, and
-the rest of the archive is not affected. For an exact copy, close the
-container's sessions first (`proot-distro kill CONTAINER`).
+You can back up a container while it is in use. Each file is saved as it
+was when read. For an exact copy, close the container's sessions first
+(`proot-distro kill CONTAINER`).
+
+**Warnings.** A problem with one file does not stop the backup. `backup`
+prints a warning naming the file and continues to the end:
+
+| What happened | What the archive holds |
+|---|---|
+| The file or directory cannot be read, or was removed during the backup. | Nothing for that file, or the directory without its contents. |
+| The file grew while it was being read. | The file cut off at its earlier size. |
+| The file was changed in place while it was being read. | Possibly a mix of old and new content. |
+| The file got shorter while it was being read, or reading it failed partway. | The file with zeros at the end. |
+| The content of a hard link (as emulated by `proot`) is missing. | A broken link. |
+
+The rest of the archive is not affected and can be restored. Warnings are
+shown even with `--quiet`.
+
+**Exit status.** `0` when everything was archived. `1` when the backup
+failed, and also when it finished with warnings. In the second case the
+archive is still written.
 
 `backup` is **TTY-safe** when piping into an interactive consumer
 (e.g. `gpg -c` with a pinentry prompt): all progress output is
@@ -1294,6 +1309,10 @@ proot-distro backup ubuntu | gpg -c > ubuntu.tar.gpg
 
 # Verbose listing while archiving
 proot-distro backup ubuntu --output ubuntu.tar --verbose
+
+# Show only problems, and check the result in a script
+proot-distro backup ubuntu --output ubuntu.tar.xz --quiet \
+    || echo "The backup failed or has warnings"
 ```
 
 ---

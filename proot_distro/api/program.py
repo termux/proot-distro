@@ -2128,6 +2128,9 @@ class ProotDistro:
     ) -> BackupResult:
         """Write a container backup to a host path or binary stream.
 
+        A file that cannot be read, or that changes while it is read, does
+        not fail the backup. It is named in a warning event.
+
         Args:
             name: Container to archive.
             output: New host path (compression is chosen from its suffix) or

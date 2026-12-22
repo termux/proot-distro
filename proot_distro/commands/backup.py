@@ -18,7 +18,12 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
 
-"""CLI adapter for the shared container backup service."""
+"""CLI adapter for the shared container backup service.
+
+Exits with status 1 when the backup failed, and also when it finished with
+warnings: the archive is there, but some files are missing from it or may
+not match the originals.
+"""
 
 import sys
 
@@ -49,7 +54,7 @@ def command_backup(args) -> None:
         output_file = sys.stdout.buffer
 
     try:
-        backup_container(
+        result = backup_container(
             args.container_name,
             output_path=output_path,
             output_file=output_file,
@@ -73,6 +78,9 @@ def command_backup(args) -> None:
             crit_error(str(exc))
         sys.exit(1)
     except KeyboardInterrupt:
+        sys.exit(1)
+
+    if result.warnings:
         sys.exit(1)
 
 

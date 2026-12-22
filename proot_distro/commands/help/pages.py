@@ -270,11 +270,26 @@ HELP_PAGES = {
             ("-v, --verbose",
              "Log each file name as it is added to the archive."),
             ("-q, --quiet",
-             "Suppress non-error output. Mutually exclusive "
+             "Show only warnings and errors. Mutually exclusive "
              "with --verbose."),
         ],
         "examples": [
             f"{PROGRAM_NAME} backup ubuntu --output ~/ubuntu.tar.xz",
+        ],
+        "footer": [
+            {
+                "title": "NOTES",
+                "intro": (
+                    "A file that cannot be read, or that is being "
+                    "written to while it is read, does not stop the "
+                    "backup. It is named in a warning, which --quiet "
+                    "does not hide."
+                    "\n\n"
+                    "Exit status is 1 when the backup failed, and also "
+                    "when it finished with warnings. In the second "
+                    "case the archive is still written."
+                ),
+            },
         ],
     },
 

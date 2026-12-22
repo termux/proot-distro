@@ -113,12 +113,18 @@ class Transfer:
 
 @dataclass(frozen=True)
 class ArchiveBackup:
-    """A container archive written to a path or caller-owned stream."""
+    """A container archive written to a path or caller-owned stream.
+
+    *warnings* counts the warnings reported on the way. The archive is
+    complete and usable either way; any other number than zero means
+    some files are missing from it or may not match the originals.
+    """
 
     container_name: str
     output: Optional[str]
     compression: str
     size_bytes: Optional[int]
+    warnings: int = 0
 
 
 @dataclass(frozen=True)

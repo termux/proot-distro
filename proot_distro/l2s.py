@@ -36,6 +36,7 @@
 # recognises a stand-in and confines its target to the rootfs, and
 # open_l2s_backing() opens what it names without trusting the path.
 
+import errno
 import os
 import signal
 import stat
@@ -51,6 +52,17 @@ from proot_distro.message import log_info, log_error
 # spellings are accepted so layers produced by either build are
 # recognised.
 _L2S_NAME_PREFIXES = (".proot.l2s.", ".l2s.")
+
+
+def is_l2s_target(target: str) -> bool:
+    """True when the symlink target *target* names an l2s intermediate.
+
+    By its basename alone, which is what resolve_l2s_target() recognises
+    one by. That function answers None both for an ordinary symlink and
+    for a stand-in it refuses to follow out of the rootfs; this is what
+    tells the two apart.
+    """
+    return os.path.basename(target).startswith(_L2S_NAME_PREFIXES)
 
 
 def resolve_l2s_target(symlink_full: str, target: str, rootfs: str):
@@ -93,8 +105,7 @@ def resolve_l2s_target(symlink_full: str, target: str, rootfs: str):
     Callers open the result with open_l2s_backing() rather than by path,
     which re-walks it with O_NOFOLLOW; see there for why.
     """
-    name = os.path.basename(target)
-    if not name.startswith(_L2S_NAME_PREFIXES):
+    if not is_l2s_target(target):
         return None
     if os.path.isabs(target):
         abs_target = target
@@ -113,7 +124,8 @@ def resolve_l2s_target(symlink_full: str, target: str, rootfs: str):
     return real_target
 
 
-def open_l2s_backing(rootfs: str, l2s_path: str, *, rootfs_fd: int = None):
+def open_l2s_backing(rootfs: str, l2s_path: str, *, rootfs_fd: int = None,
+                     raise_errors: bool = False):
     """Open the backing file resolve_l2s_target() named. (fd, stat) or None.
 
     Resolving a path and reading it are two steps, and between them a
@@ -135,11 +147,17 @@ def open_l2s_backing(rootfs: str, l2s_path: str, *, rootfs_fd: int = None):
     open_regular_at() refuses anything that is not a regular file, so a
     FIFO planted under the name cannot block the read waiting for a peer
     that never comes.
+
+    With *raise_errors* the OSError that kept the file from being opened
+    is raised instead of answered with None, for a caller that has to say
+    why the content is missing.
     """
     rootfs_real = os.path.realpath(rootfs)
     rel = os.path.relpath(l2s_path, rootfs_real)
     parts = [p for p in rel.split(os.sep) if p and p != os.curdir]
     if not parts or os.pardir in parts:
+        if raise_errors:
+            raise OSError(errno.EINVAL, "not a file inside the rootfs")
         return None
     fd = None
     try:
@@ -151,6 +169,8 @@ def open_l2s_backing(rootfs: str, l2s_path: str, *, rootfs_fd: int = None):
             fd = nxt
         return dirfd.open_regular_at(fd, parts[-1], os.O_RDONLY)
     except OSError:
+        if raise_errors:
+            raise
         return None
     finally:
         if fd is not None:

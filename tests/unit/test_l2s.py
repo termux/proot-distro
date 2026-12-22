@@ -4,6 +4,8 @@
 import os
 import signal
 
+import pytest
+
 from proot_distro import l2s
 
 
@@ -67,3 +69,26 @@ def test_rewrite_l2s_targets(tmp_path):
     assert os.readlink(str(other)) == "/somewhere/else"
     # Signal handlers restored after the walk.
     assert after_int == before_int
+
+
+def test_is_l2s_target_goes_by_the_basename():
+    assert l2s.is_l2s_target("/any/where/.proot.l2s.x0001")
+    assert l2s.is_l2s_target("../.l2s.x0001")
+    assert not l2s.is_l2s_target("/rootfs/.l2s/x")
+    assert not l2s.is_l2s_target("etc/hostname")
+
+
+def test_open_l2s_backing_raises_the_reason_only_when_asked(tmp_path):
+    root = tmp_path / "rootfs"
+    root.mkdir()
+    gone = str(root / ".l2s" / ".proot.l2s.x0001")
+
+    assert l2s.open_l2s_backing(str(root), gone) is None
+    with pytest.raises(FileNotFoundError):
+        l2s.open_l2s_backing(str(root), gone, raise_errors=True)
+
+    # The rootfs itself, or anything above it, is not a file in it.
+    for path in (str(root), str(tmp_path / "outside")):
+        assert l2s.open_l2s_backing(str(root), path) is None
+        with pytest.raises(OSError, match="not a file inside the rootfs"):
+            l2s.open_l2s_backing(str(root), path, raise_errors=True)
