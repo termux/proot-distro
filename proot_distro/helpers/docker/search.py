@@ -46,10 +46,10 @@
 # page size — the page number is an offset multiplier, so shrinking `n`
 # on the last request would re-fetch results already held.
 
-import json
 import urllib.error
 import urllib.parse
 
+from proot_distro.json_input import parse_json
 from proot_distro.message import quote_path
 from proot_distro.helpers.docker.refs import is_repository_path
 from proot_distro.helpers.download import (
@@ -184,7 +184,7 @@ def _fetch_page(query: str, page: int, page_size: int,
         raise
 
     try:
-        data = json.loads(body)
+        data = parse_json(body)
     except (ValueError, UnicodeDecodeError) as exc:
         raise RuntimeError(
             "Docker Hub returned a malformed search response."

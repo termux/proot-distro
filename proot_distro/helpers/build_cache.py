@@ -37,6 +37,7 @@ import time
 from proot_distro import dirfd, statedir
 from proot_distro.atomic import atomic_write
 from proot_distro.constants import BASE_CACHE_DIR
+from proot_distro.json_input import parse_json
 from proot_distro.locking import open_lock_file_at
 
 
@@ -137,7 +138,7 @@ def _read_index() -> bytes:
 
 def _load_index():
     try:
-        data = json.loads(_read_index())
+        data = parse_json(_read_index())
     except (OSError, ValueError):
         return {"version": 1, "entries": {}}
     if not isinstance(data, dict):
@@ -179,7 +180,7 @@ def recorded_layer_digests():
     one — the same reason lookup() runs unlocked.
     """
     try:
-        data = json.loads(_read_index())
+        data = parse_json(_read_index())
     except FileNotFoundError:
         return set(), True
     except (OSError, ValueError):

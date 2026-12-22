@@ -80,6 +80,7 @@ import time
 
 from proot_distro import dirfd, statedir
 from proot_distro.constants import RUNTIME_DIR, SESSIONS_DIR
+from proot_distro.json_input import parse_json
 from proot_distro.names import is_valid_name
 
 # What `kind` may say. A closed vocabulary, chosen in the one place
@@ -359,7 +360,7 @@ def _read_record(dir_fd, name):
     finally:
         _safe_close_fd(fd)
     try:
-        return json.loads(raw)
+        return parse_json(raw)
     except ValueError:
         return None
 

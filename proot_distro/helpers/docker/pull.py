@@ -39,11 +39,11 @@
 # word is treated as evidence of content. A reference pinned by digest
 # extends that to the top of the chain, and to a manifest-cache hit.
 
-import json
 import os
 import urllib.error
 
 from proot_distro.compress import ZSTD_AVAILABLE, unsupported_msg
+from proot_distro.json_input import parse_json
 from proot_distro.operation_errors import NetworkFailure
 from proot_distro.message import log_info, log_error, warn
 from proot_distro.progress import fmt_size
@@ -364,7 +364,7 @@ def _parse_config(body: bytes) -> dict:
     answers no such question, so it is the same as not having one.
     """
     try:
-        config = json.loads(body)
+        config = parse_json(body)
     except (ValueError, UnicodeDecodeError):
         return {}
     return config if isinstance(config, dict) else {}

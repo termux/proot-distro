@@ -27,9 +27,10 @@
 # parsing — the engine does that with the live ARG/ENV scope, using
 # expand_vars() at the bottom of this module.
 
-import json
 import re
 import shlex
+
+from proot_distro.json_input import parse_json
 
 
 # All Dockerfile instructions, per
@@ -422,8 +423,8 @@ def _try_exec_form(value):
     if not (s.startswith("[") and s.endswith("]")):
         return False, None
     try:
-        parsed = json.loads(s)
-    except (json.JSONDecodeError, ValueError):
+        parsed = parse_json(s)
+    except ValueError:
         return False, None
     if not isinstance(parsed, list):
         return False, None

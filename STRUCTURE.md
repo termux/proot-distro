@@ -35,6 +35,7 @@ proot_distro/
   constants.py  message.py  names.py  progress.py  execenv.py   Small shared pieces
   dirfd.py  statedir.py  atomic.py  locking.py  paths.py        Safe filesystem layer
   guestfile.py  l2s.py  shm.py  sysdata.py  session.py         Container runtime state
+  json_input.py                                                 Parser for JSON others can write
   session_*.py  _bootstrap.py  _detach_worker.py                Session setup/runtime helpers
   _api_worker.py  _api_session_worker.py                        Private API worker entry points
   lazy_exports.py                                               On-demand package indexes
@@ -265,6 +266,7 @@ Roughly bottom-up. Higher entries import lower ones.
 | `atomic.py` | Temp file created `O_EXCL` off a directory fd, written through its descriptor, renamed into place. |
 | `locking.py` | `flock(2)` locks: `ContainerLock` (shared/exclusive, per name, under `RUNTIME_DIR`), `BuildLock` (per image and arch) and `CacheLock` (the whole download cache: shared by its writers, exclusive for whatever deletes layer blobs), both under `BASE_CACHE_DIR`, so they hold across runtime folders that share a cache. Non-blocking, except that cache writers retry their shared `CacheLock` for `CACHE_WRITER_WAIT` seconds, so a short collection of removed layers does not refuse them. A shared holder does not overwrite a live holder's line in the lock file, so busy messages name the right command. |
 | `paths.py` | Container layout helpers, `[container:]path` specs, `pin_path()`, overlap checks. |
+| `json_input.py` | `parse_json()`: the one way JSON this program did not just write itself is parsed (state files, registry answers, image archives, Dockerfile exec forms). Nesting past a fixed limit is a `ValueError`, like any other text that is not JSON, instead of a `RecursionError`. |
 | `guestfile.py` | Read a file the way the guest sees it (chroot-style symlink following, capped, FIFO-safe). |
 | `l2s.py` | Rewrite proot link2symlink targets after a rootfs moves; `is_l2s_store_name()` knows proot's store file names. |
 | `shm.py`, `sysdata.py` | Host-side directories bound into the guest as `/dev/shm` and fake `/proc` / `/sys` files. `sysdata` rebuilds the fake `stat` and `uptime` from the host's `/proc/cpuinfo` at every login, so their CPU list matches it. |
@@ -392,8 +394,8 @@ rewrite anything under `RUNTIME_DIR` and `BASE_CACHE_DIR`.
   symlinks with every hop clamped inside the rootfs, defers hard links, and
   skips device nodes. Guest files are read through `guestfile`.
 - **A name is not evidence.** Blobs are re-hashed before use, pinned
-  references are verified top to bottom, and registry JSON is size-capped and
-  shape-checked (`decode_json_object`). A blob that fails is refused, never
+  references are verified top to bottom, and JSON is size-capped, parsed with
+  a nesting limit (`json_input`) and shape-checked (`decode_json_object`). A blob that fails is refused, never
   deleted: the copy obtained again is renamed over it, and only the exclusive
   cache lock's holder unlinks blobs (`operations/layer_gc.py`).
 - **Credentials go where they were addressed.** `same_auth_origin` guards

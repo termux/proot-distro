@@ -73,7 +73,6 @@
 # not be able to end it in an allocation the size of the response.
 
 import base64
-import json
 import math
 import os
 import re
@@ -83,6 +82,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from proot_distro.constants import PROGRAM_NAME, program_version
+from proot_distro.json_input import parse_json
 from proot_distro.message import quote_path
 # Defined with the other typed failures so that naming it does not load
 # this module; re-exported here, where the pull and push code raise it.
@@ -372,7 +372,7 @@ def decode_json_object(body: bytes, what: str) -> dict:
     the type they all already report.
     """
     try:
-        data = json.loads(body)
+        data = parse_json(body)
     except (ValueError, UnicodeDecodeError) as exc:
         raise RuntimeError(
             f"{what}: the registry returned a malformed response "

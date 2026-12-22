@@ -275,7 +275,7 @@ def _read_manifest(container_fd: int, warn) -> dict:
         return read_container_manifest_at(container_fd)
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, RecursionError) as exc:
+    except (OSError, ValueError) as exc:
         reason = (quote_error(exc) if isinstance(exc, OSError)
                   else "it does not hold what install writes")
         warn(f"manifest.json cannot be used ({reason}); the image has no "

@@ -87,6 +87,7 @@ import stat
 from proot_distro import dirfd, statedir
 from proot_distro.atomic import atomic_write
 from proot_distro.constants import LAYER_CACHE_DIR, MANIFEST_CACHE_DIR
+from proot_distro.json_input import parse_json
 from proot_distro.message import warn
 from proot_distro.operation_errors import IntegrityFailure, NotFoundFailure
 from proot_distro.helpers.docker.refs import DOCKER_TO_ARCH, canonical_ref
@@ -250,7 +251,7 @@ def _load_entry(dir_fd: int, name: str):
     except OSError:
         return None
     try:
-        payload = json.loads(statedir.read_state_file(fd))
+        payload = parse_json(statedir.read_state_file(fd))
     except (OSError, ValueError):
         # ValueError covers both a malformed document and a file that is
         # not text at all (UnicodeDecodeError), which used to escape as

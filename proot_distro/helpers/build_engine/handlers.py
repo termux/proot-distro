@@ -26,12 +26,12 @@
 # binds every Dockerfile name to its function (including the RUN and
 # COPY/ADD handlers that live in run_step.py and copy_step.py).
 
-import json
 import os
 
 from proot_distro import dirfd
 from proot_distro.atomic import publish_file
 from proot_distro.execenv import is_host_exec_var
+from proot_distro.json_input import parse_json
 from proot_distro.message import warn
 from proot_distro.helpers.build_engine.copy_step import do_add, do_copy
 from proot_distro.helpers.build_engine.errors import BuildError
@@ -343,10 +343,10 @@ def do_healthcheck(engine, instr):
     rest = value[len("CMD"):].strip()
     argv = None
     try:
-        parsed = json.loads(rest)
+        parsed = parse_json(rest)
         if isinstance(parsed, list):
             argv = ["CMD"] + list(parsed)
-    except (json.JSONDecodeError, ValueError):
+    except ValueError:
         pass
     if argv is None:
         argv = ["CMD-SHELL", rest]

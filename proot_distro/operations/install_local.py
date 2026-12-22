@@ -34,7 +34,6 @@
 #     land at the rootfs root.
 
 import hashlib
-import json
 import os
 import re
 import tarfile
@@ -42,6 +41,7 @@ import tarfile
 from proot_distro.atomic import atomic_replace
 from proot_distro.compress import require_read_support
 from proot_distro.interrupts import open_tar_member
+from proot_distro.json_input import parse_json
 from proot_distro.operation_errors import IntegrityFailure
 from proot_distro.operations.context import OperationContext
 from proot_distro.progress import clear_bar
@@ -201,7 +201,7 @@ def _oci_json_object(data: bytes, what: str) -> dict:
     TarError and RuntimeError are caught there.
     """
     try:
-        payload = json.loads(data)
+        payload = parse_json(data)
     except (ValueError, UnicodeDecodeError) as exc:
         raise IntegrityFailure(
             f"{what} is not valid JSON. The archive is corrupt or is not "

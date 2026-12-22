@@ -77,7 +77,6 @@
 #       shared on the source, exclusive on the destination, with
 #       same-container same-lock dedup and deterministic ordering.
 
-import json
 import os
 import stat
 import sys
@@ -85,6 +84,7 @@ from contextlib import contextmanager
 
 from proot_distro import dirfd, statedir
 from proot_distro.constants import CONTAINERS_DIR
+from proot_distro.json_input import parse_json
 from proot_distro.message import crit_error, quote_path
 from proot_distro.locking import ContainerLock
 from proot_distro.names import is_valid_name
@@ -369,7 +369,7 @@ def read_container_manifest_at(container_fd: int) -> dict:
         raw = statedir.read_state_file(fd)
     finally:
         os.close(fd)
-    data = json.loads(raw)
+    data = parse_json(raw)
     if not isinstance(data, dict):
         raise ValueError("manifest.json does not hold an object")
     return data
