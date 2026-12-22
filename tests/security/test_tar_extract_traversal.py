@@ -222,9 +222,12 @@ def test_directory_mode_hardened(env):
 
 def test_whiteout_removes_sibling(env):
     tmp_path, root, sentinel = env
+    # Two layers: a whiteout never applies to the one it is in.
     _extract(tmp_path, root, [
         {"name": "keep", "type": "file", "data": b"k"},
         {"name": "gone", "type": "file", "data": b"g"},
+    ], handle_whiteouts=True)
+    _extract(tmp_path, root, [
         {"name": ".wh.gone", "type": "file"},
     ], handle_whiteouts=True)
     assert os.path.exists(os.path.join(root, "keep"))
@@ -238,6 +241,8 @@ def test_opaque_whiteout_clears_parent_only(env):
         {"name": "d", "type": "dir"},
         {"name": "d/a", "type": "file", "data": b"a"},
         {"name": "d/b", "type": "file", "data": b"b"},
+    ], handle_whiteouts=True)
+    _extract(tmp_path, root, [
         {"name": "d/.wh..wh..opq", "type": "file"},
     ], handle_whiteouts=True)
     assert os.path.isdir(os.path.join(root, "d"))
@@ -323,13 +328,13 @@ def test_trailing_dot_member_dropped(env, kind, extra):
 
 def test_whiteouts_ignored_when_disabled(env):
     tmp_path, root, sentinel = env
-    # With handle_whiteouts=False (plain rootfs tar), .wh. files are simply
-    # skipped, not interpreted — and the target survives.
+    # With handle_whiteouts=False (plain rootfs tar), .wh. files are files
+    # like any other: written, not interpreted, and the target survives.
     _extract(tmp_path, root, [
         {"name": "gone", "type": "file", "data": b"g"},
         {"name": ".wh.gone", "type": "file"},
     ], handle_whiteouts=False)
-    assert os.path.exists(os.path.join(root, "gone"))
+    assert sorted(os.listdir(root)) == [".wh.gone", "gone"]
 
 
 def test_kitchen_sink_hostile_archive_contained(env):

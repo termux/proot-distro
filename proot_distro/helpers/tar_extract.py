@@ -27,8 +27,9 @@
 #                       member name (>0 only for plain rootfs tarballs
 #                       whose entries live under a wrapper directory).
 #   handle_whiteouts  — when True, OCI whiteouts (.wh.<name>, opaque
-#                       .wh..wh..opq) consume sibling entries; when
-#                       False they're silently skipped.
+#                       .wh..wh..opq) delete what lower layers left;
+#                       when False the names mean nothing special and
+#                       are written like any other.
 #
 # Invariants the loop maintains:
 #
@@ -42,6 +43,10 @@
 #   - A whiteout deletes the name after its ".wh." prefix, and that name
 #     is held to the same rule: ".wh..." spells ".." and reached above
 #     the extraction root (see _apply_whiteout).
+#   - A whiteout deletes only what was there before this archive. A layer
+#     may list its markers after its own entries, and those stay
+#     (_OwnEntries). Applying the markers in a pass of their own first
+#     would need every layer decompressed twice.
 #   - Every destination's parent is resolved through any pre-existing
 #     symlink components with each hop clamped inside the rootfs
 #     (safe_resolve_parts): absolute symlink targets are re-rooted at the
@@ -276,11 +281,43 @@ class _Parents:
             self._key = None
 
 
+class _OwnEntries:
+    """What the layer being applied has written, which whiteouts spare.
+
+    A whiteout is about the layers below. The OCI spec has one apply the
+    same wherever in the layer it is listed, so what the layer itself put
+    there has to be told from what was there already. Entries are kept
+    under the components their parent resolved to, the ones they were
+    written by, so an entry that went through a symlink is found again.
+
+    Every directory above an entry counts as the layer's too, whether the
+    layer lists it or not: deleting one would take the entry with it.
+    """
+
+    def __init__(self):
+        self._names = {(): set()}   # parent components -> entry names
+        # Directories that hold nothing of the lower layers any more. No
+        # later entry can bring any of that back, so each is gone through
+        # once however many markers a layer has.
+        self.cleared = set()
+
+    def add(self, parent_parts, name: str) -> None:
+        parent = tuple(parent_parts)
+        while parent not in self._names:
+            self._names[parent] = {name}
+            parent, name = parent[:-1], parent[-1]
+        self._names[parent].add(name)
+
+    def holds(self, parent: tuple, name: str) -> bool:
+        return name in self._names.get(parent, ())
+
+
 def _extract_stream(raw_fh, total_size, rootfs_fd, *, strip,
                     handle_whiteouts) -> None:
     """The extraction proper, over an already-open binary stream."""
     deferred_links: list = []  # (dest, src) — copied after all regular files
     deferred_dirs: list = []   # (parts, mtime) — stamped after all writes
+    own = _OwnEntries() if handle_whiteouts else None
 
     parents = _Parents(rootfs_fd)
     try:
@@ -290,7 +327,7 @@ def _extract_stream(raw_fh, total_size, rootfs_fd, *, strip,
                 _process_member(
                     member, tf, rootfs_fd, parents,
                     strip=strip,
-                    handle_whiteouts=handle_whiteouts,
+                    own=own,
                     deferred_links=deferred_links,
                     deferred_dirs=deferred_dirs,
                 )
@@ -365,7 +402,8 @@ def _copy_hardlink(rootfs_fd, parents, dest_parts, src_parts) -> None:
 # ----- per-member dispatch -------------------------------------------------
 
 def _process_member(member, tf, rootfs_fd, parents, *, strip,
-                    handle_whiteouts, deferred_links, deferred_dirs):
+                    own, deferred_links, deferred_dirs):
+    """Write one member. *own* is None when whiteouts are not handled."""
     if member.isblk() or member.ischr() or member.isfifo():
         return
 
@@ -399,14 +437,14 @@ def _process_member(member, tf, rootfs_fd, parents, *, strip,
         return
     name = rel_parts[-1]
 
-    if handle_whiteouts and is_whiteout(name):
+    if own is not None and is_whiteout(name):
         # No parent is created for a whiteout: it only ever removes, and
         # a directory that is not there has nothing in it to remove.
         try:
             parent_fd = parents.get(parent_parts, create=False)
         except OSError:
             return
-        _apply_whiteout(parent_fd, name)
+        _apply_whiteout(rootfs_fd, parent_fd, tuple(parent_parts), name, own)
         return
 
     parent_fd = parents.get(parent_parts, create=True)
@@ -442,27 +480,32 @@ def _process_member(member, tf, rootfs_fd, parents, *, strip,
         _write_symlink(parent_fd, name, member)
 
     elif member.islnk():
+        # Not the layer's own yet: it is written after the last whiteout,
+        # and until then the name may still be a lower layer's.
         _defer_hardlink(member, strip, rel_parts, deferred_links)
+        return
 
     elif member.isreg():
         _write_regular(parent_fd, name, member, tf)
 
+    else:
+        return
 
-def _apply_whiteout(parent_fd, basename) -> None:
+    if own is not None:
+        own.add(parent_parts, name)
+
+
+def _apply_whiteout(rootfs_fd, parent_fd, parent, basename, own) -> None:
     """Apply the OCI whiteout *basename* inside the directory parent_fd.
 
-    Every removal is named as (dir_fd, entry) off the descriptor the
-    resolved parent was walked to, so a whiteout cannot be aimed at
-    anything the walk did not open itself.
+    *parent* is the components that directory resolved to. Every removal
+    is named as (dir_fd, entry) off a descriptor the resolved components
+    were walked to, so a whiteout cannot be aimed at anything the walk
+    did not open itself.
     """
     if basename == OPAQUE_WHITEOUT:
-        # Opaque whiteout: clear everything inside the parent dir.
-        try:
-            entries = dirfd.listdir_at(parent_fd)
-        except OSError:
-            return
-        for entry in entries:
-            dirfd.rmtree_at(parent_fd, entry, force=True)
+        # Opaque whiteout: everything the lower layers put in there.
+        _clear_lower(rootfs_fd, parent, own)
         return
     if is_whiteout(basename):
         # Regular whiteout: delete the named sibling. What is deleted is
@@ -480,8 +523,51 @@ def _apply_whiteout(parent_fd, basename) -> None:
         # Naming the entry as (dir_fd, target) makes this structural: a
         # component of a path is not something rmtree_at can be handed.
         target = basename[len(WHITEOUT_PREFIX):]
-        if target not in ("", os.curdir, os.pardir):
+        if target in ("", os.curdir, os.pardir):
+            return
+        if own.holds(parent, target):
+            # The layer replaced it. Of a directory, what the lower layers
+            # had in it still has to go.
+            _clear_lower(rootfs_fd, parent + (target,), own)
+        else:
             dirfd.rmtree_at(parent_fd, target, force=True)
+
+
+def _clear_lower(rootfs_fd, top, own) -> None:
+    """Remove what lower layers left in the directory *top* names.
+
+    Only directories with something of the layer's own are gone into, and
+    each is walked to from the rootfs, one open at a time, so neither the
+    stack nor the descriptor table limits how deep a layer may go. A name
+    that is no directory, or is not there, has nothing in it.
+    """
+    pending = [top]
+    while pending:
+        parts = pending.pop()
+        if parts in own.cleared:
+            continue
+        try:
+            fd = dirfd.descend_at(rootfs_fd, parts)
+        except OSError:
+            continue
+        try:
+            try:
+                entries = dirfd.listdir_at(fd)
+            except OSError:
+                continue
+            for entry in entries:
+                if not own.holds(parts, entry):
+                    dirfd.rmtree_at(fd, entry, force=True)
+                    continue
+                try:
+                    mode = dirfd.lstat_at(fd, entry).st_mode
+                except OSError:
+                    continue
+                if stat.S_ISDIR(mode):
+                    pending.append(parts + (entry,))
+        finally:
+            os.close(fd)
+        own.cleared.add(parts)
 
 
 def _write_symlink(parent_fd, name, member) -> None:

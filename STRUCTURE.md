@@ -241,7 +241,7 @@ Session implementation is split by concern:
 | `helpers/build_cache.py` | Recipe-hash index so unchanged steps replay a cached layer. |
 | `helpers/whiteouts.py` | The file names that delete in an image layer (`.wh.*`), for the extractor and for every layer writer. No layer can hold a file named that way, so none is packed: `backup --type oci` and `BuildEngine.leave_out()` name what stayed behind. |
 | `helpers/oci_writer.py` | Final `build` outputs: manifest cache entry plus atomic path or sequential stream OCI tarballs. `write_image_layout()` writes the archive members for `backup --type oci` as well. |
-| `helpers/tar_extract.py` | The single streaming tar -> rootfs extractor, used for layers and plain tarballs. |
+| `helpers/tar_extract.py` | The single streaming tar -> rootfs extractor, used for layers and plain tarballs. A layer's whiteouts delete what lower layers left and spare the layer's own entries, in whatever order it lists them. |
 | `helpers/tar_pack.py` | `add_file_member()`: the one way a file's bytes become a tar member. It always writes the size the header states, pads a file that shrinks or fails mid-read with zeros, and returns the shortfall. `backup` warns about it, a build layer fails. Errors writing the archive propagate. |
 | `helpers/rootfs.py` | Post-extraction fixups: `resolv.conf`, `/etc/hosts`, Android uid/gid entries, and taking those entries out again (`strip_android_ids`). |
 | `helpers/download.py` | HTTP opener, redirect policy, retries (honouring `Retry-After`, giving up on a spent quota), `download_file`, `sha256_file`. |
