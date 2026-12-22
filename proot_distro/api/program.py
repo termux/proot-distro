@@ -1945,7 +1945,8 @@ class ProotDistro:
     ) -> ContainerInfo:
         """Reinstall a container from its recorded OCI image.
 
-        All changes made inside the container are lost. The image reference
+        All changes made inside the container are lost. An image that is
+        not available leaves the container unchanged. The image reference
         is read from the container's own metadata, so static credentials
         must be scoped with ``registry=``.
 
@@ -1953,7 +1954,8 @@ class ProotDistro:
             InvalidArgumentError: *name* is malformed, or the static
                 credentials have no ``registry``.
             NotFoundError: The container does not exist.
-            UnsupportedOperationError: It was not installed from an OCI image.
+            UnsupportedOperationError: It was not installed from an image
+                in a registry.
             BusyError: The container is locked by another operation or
                 session, or the cache is being cleaned.
             AlreadyExistsError: Something took the name while the new

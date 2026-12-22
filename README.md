@@ -350,7 +350,7 @@ Two archive formats are supported, auto-detected by reading the first
   Layers are applied in order with
   full whiteout semantics, layer blobs are cached, and `manifest.json`
   is written so `run` works like with a registry-pulled image. `reset`
-  downloads the image by its name from a registry, not from the archive.
+  is not available, because it downloads images from a registry.
 
 The container name is derived from the archive filename by stripping
 known extensions (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`,
@@ -1208,9 +1208,13 @@ proot-distro reset CONTAINER
 Remove the container rootfs and reinstall it from the Docker image
 recorded at install time. **All data inside the container is lost.**
 
-The old container is removed completely before the new one is
-written, so a reset never needs room for both. If the reset then fails
-(for example, the registry cannot be reached) or is stopped, the
+The reset first checks that the image is available. If the registry
+cannot be reached or does not have the image, the container is not
+changed.
+
+Then the old container is removed completely before the new one is
+written, so a reset never needs room for both. If the reset fails after
+that (for example, a download is interrupted) or is stopped, the
 container is gone, and the reset tells you how to install it again:
 
 ```
@@ -1223,9 +1227,9 @@ exits with an error — reset is supported for OCI image installs only
 (plain rootfs tarballs cannot be re-pulled). The recorded image must be a
 registry image: a local file path or URL found there is refused.
 
-Do not reset a container installed from an image archive, unless the same
-image is also in a registry. `reset` does not use the archive, so the
-container would be removed and could not be downloaded again.
+A container installed from an image archive cannot be reset either,
+because `reset` downloads images from a registry. To start over, remove
+the container and install the archive again.
 
 | Option | Description |
 |---|---|
@@ -1371,8 +1375,8 @@ configuration files.
   installed from a `raw` archive has no `run`. For containers with an
   unusual directory layout, such as `termux/termux-docker`, only `oci`
   works.
-- Do not use `reset` on a container installed from such an archive. To
-  start over, remove it and install the archive again.
+- `reset` is not available for a container installed from such an archive.
+  To start over, remove it and install the archive again.
 - `restore` accepts only the `normal` type.
 - `oci` needs free space for a temporary copy of the compressed container.
   It is removed automatically.

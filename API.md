@@ -101,7 +101,7 @@ Only names in `proot_distro.api.__all__` are covered. Everything below
 | `list_sessions()` | Active sessions, as a tuple of `SessionInfo`. |
 | `remove_container(NAME)` | Permanently remove a container. Returns its former `ContainerInfo`. |
 | `rename_container(OLD, NEW)` | Rename a container. Returns the new `ContainerInfo`. |
-| `reset_container(NAME)` | Reinstall an OCI container from its image. All changes in it are lost. The old container is removed completely before the new one is written, so a failed or cancelled reset leaves no container; the error's message (a cancellation's too) says how to install it again. |
+| `reset_container(NAME)` | Reinstall an OCI container from its image. All changes in it are lost. If the image is not available, the container is not changed. Otherwise the old container is removed completely before the new one is written, so a reset that fails or is cancelled after that leaves no container; the error's message (a cancellation's too) then says how to install it again. |
 | `remove_image(IDENTIFIER, architecture=)` | Remove cached images by reference, ID prefix or cache identifier. |
 | `clear_cache(orphan=False, build_cache=False)` | Clear the whole cache, only orphan layers, or only the build cache. Also removes the scratch files of killed builds, which the byte counts leave out. |
 | `search(QUERY, limit=25)` | Search public Docker Hub repositories. Returns `SearchResult`. |
@@ -624,7 +624,7 @@ cache is free, and the first operation that finds it free deletes them.
 | `AuthenticationError` | The registry refused the credentials or permissions. |
 | `NetworkError` | Talking to a remote service failed. |
 | `IntegrityError` | Content failed a digest or structure check. |
-| `UnsupportedOperationError` | Not possible for this resource, such as resetting a plain rootfs archive. |
+| `UnsupportedOperationError` | Not possible for this resource, such as resetting a container installed from an archive. |
 | `PartialOperationError` | Some entries were processed but not all. |
 | `OperationCancelledError` | A cancellation token stopped the operation. |
 | `SessionStartupTimeoutError` | Session setup exceeded `startup_timeout`. |

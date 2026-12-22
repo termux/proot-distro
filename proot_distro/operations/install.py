@@ -61,10 +61,13 @@ from proot_distro.progress import clear_bar
 from proot_distro.locking import CACHE_WRITER_WAIT, CacheLock, ContainerLock
 from proot_distro.arch import get_device_cpu_arch, normalize_arch
 from proot_distro.names import NAME_RULE_HINT, is_valid_name
-from proot_distro.paths import container_is_installed
+from proot_distro.paths import (
+    FROM_ARCHIVE, INSTALLED_FROM, container_is_installed,
+)
 from proot_distro.sysdata import setup_fake_sysdata
 from proot_distro.helpers.docker import (
     InvalidReference, derive_alias, parse_reference, pull_image,
+    require_manifest,
 )
 from proot_distro.helpers.rootfs import (
     open_etc,
@@ -164,6 +167,8 @@ def install_container(
     installed, and it is removed completely before the new one is built
     (container_staging.clear_container), so the two never take up space
     at the same time. *replace* then records whether a failure lost it.
+    The image's manifest is obtained before the removal, so an image that
+    cannot be had leaves the container as it was.
     """
     context = context if context is not None else OperationContext()
     if not isinstance(image_ref, str) or not image_ref:
@@ -281,6 +286,41 @@ def _is_regular_at(dir_fd: int, name: str) -> bool:
     return stat.S_ISREG(st.st_mode)
 
 
+def _require_image(install_name, image_ref, dist_arch, allow_insecure,
+                   context) -> None:
+    """Make sure *image_ref* can be had before its container is removed.
+
+    Raises what the pull would. The container is untouched then, and the
+    user is told so: the failures of a later step do cost it.
+    """
+    try:
+        require_manifest(image_ref, dist_arch, insecure=allow_insecure)
+    except KeyboardInterrupt as exc:
+        clear_bar()
+        context.error(
+            "Aborted by user.", phase="install", resource=install_name
+        )
+        exc.reported = True
+        raise
+    except (OSError, RuntimeError) as exc:
+        clear_bar()
+        context.error(
+            f"The image of container '{install_name}' cannot be obtained: "
+            f"{exc}",
+            phase="install", resource=install_name,
+        )
+        context.error(
+            f"Container '{install_name}' was not changed.",
+            phase="install", resource=install_name,
+        )
+        failure = (exc if isinstance(exc, RuntimeError)
+                   else OperationFailure(str(exc)))
+        failure.reported = True
+        if failure is exc:
+            raise
+        raise failure from exc
+
+
 def _run_install(
     install_name: str,
     image_ref: str,
@@ -308,6 +348,9 @@ def _run_install(
             raise NotFoundFailure(
                 f"container '{install_name}' is not installed."
             )
+        if local_path is None and url is None:
+            _require_image(install_name, image_ref, dist_arch,
+                           allow_insecure, context)
         context.info(
             f"Removing the old container '{install_name}'...",
             phase="install", resource=install_name,
@@ -416,6 +459,11 @@ def _run_install(
                 "manifest": metadata.get("manifest", {}),
                 "image_config": metadata.get("image_config", {}),
             }
+            if local_path is not None or url is not None:
+                # The reference is what the archive calls itself. No
+                # registry need have that image, or it has another one
+                # under the name, so `reset` must not go by it.
+                manifest_data[INSTALLED_FROM] = FROM_ARCHIVE
             try:
                 with atomic_write_at(container_fd, "manifest.json",
                                      "w") as fh:

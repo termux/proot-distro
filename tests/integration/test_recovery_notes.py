@@ -49,7 +49,15 @@ def plain_registry():
 def test_a_failed_reset_says_in_its_exception_how_to_get_it_back(
         builders, plain_registry):
     """Regression: only an event said the container was gone."""
+    from proot_distro.helpers.docker.cache import save_manifest_cache
+
     ref = f"{plain_registry}/team/app:1"
+    # The manifest is there and its layer is not: a reset without the
+    # manifest stops before it removes anything (test_reset_image_missing).
+    save_manifest_cache(ref, "x86_64", {
+        "schemaVersion": 2,
+        "layers": [{"digest": "sha256:" + "5" * 64, "size": 1}],
+    }, "team/app", {})
     builders.make_container("box", manifest={
         "image_ref": ref, "arch": "x86_64",
         "manifest": {"schemaVersion": 2, "layers": []},

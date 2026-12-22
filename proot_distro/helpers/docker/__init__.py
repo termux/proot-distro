@@ -32,7 +32,8 @@
 #   layers.py      — download_blob + apply_layer (delegates to
 #                    helpers/tar_extract for the per-member loop).
 #   pull.py        — pull_image: full pipeline from cache check
-#                    through manifest fetch, layer download, apply.
+#                    through manifest fetch, layer download, apply;
+#                    require_manifest: its first half alone.
 #   search.py      — search_images: Docker Hub's repository search,
 #                    the one registry API that is Hub-only.
 
@@ -86,6 +87,7 @@ _EXPORTS = {
     "registry_base_url": "transport",
     "same_auth_origin": "transport",
     "require_data_digest": "cache",
+    "require_manifest": "pull",
     "open_required_layer": "cache",
     "save_manifest_cache": "cache",
     "search_images": "search",

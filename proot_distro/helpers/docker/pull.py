@@ -485,10 +485,7 @@ def pull_image(
     # finally, on every path out including a failed download.
     usable: dict = {}
 
-    if ref.digest:
-        manifest, image_config = _cached_pin(image_ref, ref, arch)
-    else:
-        manifest, _repo, image_config = load_manifest_cache(image_ref, arch)
+    manifest, image_config = _cached_manifest(image_ref, ref, arch)
     # Docker Hub is verified HTTPS whatever --allow-insecure says; decided
     # here, once, so no request below can be made on the insecure opener.
     insecure = insecure_for(ref.registry, insecure)
@@ -499,6 +496,40 @@ def pull_image(
         )
     finally:
         _close_all(usable.values())
+
+
+def require_manifest(image_ref: str, arch: str, insecure: bool = False):
+    """Have the image's manifest in the cache, or raise as pull_image does.
+
+    For `reset`, which removes a container before it pulls the image
+    again: an image that no registry has, or a registry that cannot be
+    reached, has to be found out while the container is still there. The
+    pull that follows takes the manifest from the cache, so the registry
+    is asked for it once.
+
+    The layers are not looked at. One that then cannot be downloaded
+    still fails the pull.
+    """
+    ref = parse_reference(image_ref)
+    manifest, _image_config = _cached_manifest(image_ref, ref, arch)
+    if manifest is None:
+        manifest, _image_config, _auth, _base = _fetch_manifest(
+            image_ref, ref, arch, insecure_for(ref.registry, insecure)
+        )
+    if not manifest_layers(manifest, image_ref):
+        raise RuntimeError(_no_layers_msg(image_ref))
+
+
+def _no_layers_msg(image_ref: str) -> str:
+    return f"Manifest for '{image_ref}' contains no filesystem layers."
+
+
+def _cached_manifest(image_ref: str, ref, arch: str) -> tuple:
+    """(manifest, image_config) out of the cache, or (None, {})."""
+    if ref.digest:
+        return _cached_pin(image_ref, ref, arch)
+    manifest, _repo, image_config = load_manifest_cache(image_ref, arch)
+    return manifest, image_config
 
 
 def _cached_pin(image_ref: str, ref, arch: str) -> tuple:
@@ -539,6 +570,56 @@ def _cached_pin(image_ref: str, ref, arch: str) -> tuple:
              f"verify against its digest; fetching it again.")
         return None, {}
     return manifest, image_config
+
+
+def _fetch_manifest(image_ref, ref, arch, insecure) -> tuple:
+    """Get an image's manifest and config from its registry and cache them.
+
+    Returns (manifest, image_config, auth, base), the last two being what
+    the layers can then be downloaded with.
+    """
+    try:
+        manifest, auth, base, documents = _resolve_single_manifest(
+            image_ref, ref, arch, insecure
+        )
+        cfg_digest = _config_digest(manifest)
+        if ref.digest:
+            # All of it or none of it: an image delivered without the
+            # config its pin names is not the image the pin names, so
+            # the leniency _fetch_config_blob allows a tag is not
+            # extended here -- and the bytes are kept, so that a later
+            # hit can check them again.
+            image_config = {}
+            if cfg_digest:
+                body = _download_config(
+                    ref.repo, cfg_digest, auth, base, insecure
+                )
+                documents[cfg_digest] = body
+                image_config = _parse_config(body)
+    except NETWORK_ERRORS as net_err:
+        if isinstance(net_err, urllib.error.HTTPError):
+            if net_err.code in (401, 403):
+                raise RegistryAuthenticationError(
+                    auth_denied_msg(image_ref, net_err.code)
+                ) from net_err
+            if net_err.code == 429:
+                raise RuntimeError(
+                    rate_limited_msg(image_ref, ref, net_err)
+                ) from net_err
+            if net_err.code == 404:
+                raise RuntimeError(
+                    f"Image not found: '{image_ref}' does not exist "
+                    f"on the registry."
+                ) from net_err
+        log_error(f"No cached manifest found for '{image_ref}' ({arch}).")
+        raise NetworkFailure(f"Network error: {net_err}") from net_err
+    if not ref.digest:
+        image_config = _fetch_config_blob(
+            ref.repo, cfg_digest, auth, base, insecure
+        )
+    save_manifest_cache(image_ref, arch, manifest, ref.repo, image_config,
+                        documents=documents)
+    return manifest, image_config, auth, base
 
 
 def _pull_layers(image_ref, rootfs_fd, arch, insecure,
@@ -590,56 +671,16 @@ def _pull_layers(image_ref, rootfs_fd, arch, insecure,
                           f"cache.")
                 raise NetworkFailure(f"Network error: {net_err}") from net_err
     else:
-        try:
-            manifest, auth, base, documents = _resolve_single_manifest(
-                image_ref, ref, arch, insecure
-            )
-            cfg_digest = _config_digest(manifest)
-            if ref.digest:
-                # All of it or none of it: an image delivered without the
-                # config its pin names is not the image the pin names, so
-                # the leniency _fetch_config_blob allows a tag is not
-                # extended here -- and the bytes are kept, so that a later
-                # hit can check them again.
-                image_config = {}
-                if cfg_digest:
-                    body = _download_config(
-                        repo, cfg_digest, auth, base, insecure
-                    )
-                    documents[cfg_digest] = body
-                    image_config = _parse_config(body)
-        except NETWORK_ERRORS as net_err:
-            if isinstance(net_err, urllib.error.HTTPError):
-                if net_err.code in (401, 403):
-                    raise RegistryAuthenticationError(
-                        auth_denied_msg(image_ref, net_err.code)
-                    ) from net_err
-                if net_err.code == 429:
-                    raise RuntimeError(
-                        rate_limited_msg(image_ref, ref, net_err)
-                    ) from net_err
-                if net_err.code == 404:
-                    raise RuntimeError(
-                        f"Image not found: '{image_ref}' does not exist "
-                        f"on the registry."
-                    ) from net_err
-            log_error(f"No cached manifest found for '{image_ref}' ({arch}).")
-            raise NetworkFailure(f"Network error: {net_err}") from net_err
-        if not ref.digest:
-            image_config = _fetch_config_blob(
-                repo, cfg_digest, auth, base, insecure
-            )
-        save_manifest_cache(image_ref, arch, manifest, repo, image_config,
-                            documents=documents)
+        manifest, image_config, auth, base = _fetch_manifest(
+            image_ref, ref, arch, insecure
+        )
         usable.update(
             _usable_cached_layers(manifest_layers(manifest, image_ref))
         )
 
     layers = manifest_layers(manifest, image_ref)
     if not layers:
-        raise RuntimeError(
-            f"Manifest for '{image_ref}' contains no filesystem layers."
-        )
+        raise RuntimeError(_no_layers_msg(image_ref))
 
     n_layers = len(layers)
     for i, layer in enumerate(layers):

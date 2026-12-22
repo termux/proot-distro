@@ -34,6 +34,7 @@ from proot_distro.operations.install import install_container
 from proot_distro.operations.locks import operation_lock
 from proot_distro.paths import (
     container_image_origin,
+    container_is_from_archive,
     container_is_installed,
 )
 
@@ -47,7 +48,18 @@ def _registry_origin(name):
     is honoured only when it parses as a registry reference: anything else
     (a host path, a URL) would have reset extract a file of the guest's
     choosing from the host, or fetch one, into the guest's own rootfs.
+
+    A container installed from an image archive is refused. Its reference
+    is only what the archive calls itself: the registry has no such image,
+    and reset would have removed the container for nothing, or it has
+    someone else's under that name.
     """
+    if container_is_from_archive(name):
+        raise UnsupportedFailure(
+            f"container '{name}' was installed from an image archive, and "
+            f"reset downloads images from a registry. To start over, remove "
+            f"the container and install the archive again."
+        )
     image_ref, architecture = container_image_origin(name)
     if not image_ref:
         raise UnsupportedFailure(
@@ -92,9 +104,11 @@ def reset_container(name, *, context=None):
         # fits and one that does not. The whole container goes, not just
         # its rootfs: shm/, sysdata/ and manifest.json belonged to the old
         # rootfs and are made anew. At no point is a half container under
-        # the name. But once the old one is gone a failure loses it --
-        # the registry unreachable, the image damaged, Ctrl-C -- and with
-        # it manifest.json, the record a second reset would need. So the
+        # the name. The image's manifest is obtained first, so a registry
+        # that cannot be reached or has no such image costs nothing. But
+        # once the old one is gone a failure loses it -- a layer that
+        # cannot be downloaded, a full disk, Ctrl-C -- and with it
+        # manifest.json, the record a second reset would need. So the
         # user is told the install that brings it back, and so is an API
         # caller that reads no events (attach_recovery). Whether it is
         # gone is recorded as the two renames happen (Replacement), not

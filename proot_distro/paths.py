@@ -338,6 +338,12 @@ def open_container_manifest(name: str):
         os.close(dir_fd)
 
 
+# The key of manifest.json that install sets, and its value, when the image
+# came from a local archive or an URL instead of a registry.
+INSTALLED_FROM = "installed_from"
+FROM_ARCHIVE = "archive"
+
+
 def read_container_manifest(name: str) -> dict:
     """Return a container's manifest.json as a dict.
 
@@ -435,6 +441,19 @@ def container_image_origin(name: str) -> tuple:
     ref, arch = data.get("image_ref"), data.get("arch")
     return (ref if isinstance(ref, str) else "",
             arch if isinstance(arch, str) else "")
+
+
+def container_is_from_archive(name: str) -> bool:
+    """Whether manifest.json says the image came out of an archive.
+
+    Containers installed before that was recorded, and any whose manifest
+    a guest has rewritten, answer False.
+    """
+    try:
+        data = read_container_manifest(name)
+    except (OSError, ValueError):
+        return False
+    return data.get(INSTALLED_FROM) == FROM_ARCHIVE
 
 
 def container_from_spec(spec: str):

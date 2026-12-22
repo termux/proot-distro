@@ -910,11 +910,13 @@ HELP_PAGES = {
             "stored Docker image manifest. All current data inside "
             "the container will be lost."
             "\n\n"
-            "The old container is removed before the new one is "
-            "written. If the reset fails, it tells you how to install "
-            "the container again."
+            "If the image is not available, the container is not "
+            "changed. Otherwise the old container is removed before the "
+            "new one is written. If the reset fails after that, it tells "
+            "you how to install the container again."
             "\n\n"
-            "Works only with containers created from Docker images."
+            "Works only with containers installed from a registry, not "
+            "from an archive."
         ),
         "options": [
             ("-h, --help", "Show this help."),
