@@ -123,9 +123,15 @@ class Replacement:
     decide it, and that could not tell: something planted there while
     the new container was built, with a rootfs of its own, passed for
     it, so the user was not told the old one was gone.
+
+    *find_image*, when given, is how install gets the image to build the
+    new container from, in place of asking the registry for it: called
+    without arguments while the cache is locked and the old container is
+    still there, it returns (manifest, image_config) or raises.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, find_image=None) -> None:
+        self.find_image = find_image
         self.name = None        # the container, once its old copy went
         self.cleared = False    # the old copy was moved aside
         self.installed = False  # the new copy was renamed onto the name

@@ -8,13 +8,14 @@
 # its registry, or whose registry could not be reached.
 #
 # install now records that the image came from an archive, and reset
-# refuses such a container. Containers installed before that carry no
-# record, so the image's manifest is also obtained before the removal,
-# whatever the container came from.
+# refuses such a container (for the ones installed before that, see
+# test_reset_older_archives.py). For a container from a registry the
+# image's manifest is obtained before the removal.
 
 import http.server
 import json
 import os
+import re
 import threading
 from types import SimpleNamespace
 
@@ -22,12 +23,13 @@ import pytest
 
 from proot_distro.api import ProotDistro, UnsupportedOperationError
 from proot_distro.arch import get_device_cpu_arch
+from proot_distro.cli import main
 from proot_distro.commands.backup import command_backup
 from proot_distro.commands.install import command_install
 from proot_distro.commands.reset import command_reset
 from proot_distro.commands.restore import command_restore
 from proot_distro.commands.remove import command_remove
-from proot_distro.constants import CONTAINERS_DIR
+from proot_distro.constants import CONTAINERS_DIR, PROGRAM_NAME
 from proot_distro.helpers.docker import cache as docker_cache
 from proot_distro.operations import install as install_service
 from proot_distro.operations.context import OperationContext
@@ -37,6 +39,7 @@ from proot_distro.paths import container_manifest, container_rootfs
 ARCH = get_device_cpu_arch()
 WORK = b"the user's data"
 KEPT = "Container 'box' was not changed."
+FROM_ARCHIVE = "container 'box' was installed from an archive"
 
 
 class _NoSuchImage(http.server.BaseHTTPRequestHandler):
@@ -91,6 +94,19 @@ def _edit_manifest(change, name="box"):
         json.dump(data, fh)
 
 
+def _as_from_a_registry(name="box"):
+    """Make the installed archive look like an older registry install.
+
+    Those have no record of where they came from, and the media type the
+    pull stored in the manifest. The registry does not have the image.
+    """
+    def change(data):
+        del data["installed_from"]
+        data["manifest"]["_ct"] = data["manifest"]["mediaType"]
+
+    _edit_manifest(change, name)
+
+
 def _reset_fails():
     with pytest.raises(SystemExit) as exc:
         command_reset(SimpleNamespace(container_name="box"))
@@ -112,14 +128,46 @@ def test_reset_refuses_a_container_installed_from_an_archive(
     _install(archive)
     _reset_fails()
     err = capsys.readouterr().err
-    assert "'box' was installed from an image archive" in err
-    assert "remove the container and install the archive again" in err
+    assert err.count(FROM_ARCHIVE) == 1
+    assert "unable to discover custom rootfs archives" in err
+    assert "Reinstall the container manually" in err
+    assert f"'{PROGRAM_NAME} remove box'" in err
+    assert f"'{PROGRAM_NAME} install --name box /path/to/archive'" in err
     assert _untouched()
+
+
+def test_what_the_refusal_says_to_do_works(archive, monkeypatch, capsys):
+    _install(archive)
+    _reset_fails()
+    remove, install = re.findall(
+        rf"'{re.escape(PROGRAM_NAME)} ([^']*)'", capsys.readouterr().err)
+    for command in (remove, install.replace("/path/to/archive", archive)):
+        monkeypatch.setattr("sys.argv", [PROGRAM_NAME, *command.split()])
+        main()
+    assert not os.path.exists(os.path.join(container_rootfs("box"), "work"))
+    assert os.path.isfile(
+        os.path.join(container_rootfs("box"), "etc", "hostname"))
+
+
+def test_a_container_from_a_plain_rootfs_archive_is_refused_the_same_way(
+        tmp_path, builders, capsys):
+    """Regression: it was told that it has no OCI manifest."""
+    path = tmp_path / "rootfs.tar"
+    builders.make_tar(str(path), builders.rootfs_members([]))
+    _install(str(path))
+    assert not os.path.exists(container_manifest("box"))
+    _reset_fails()
+    err = capsys.readouterr().err
+    assert FROM_ARCHIVE in err
+    assert "unable to discover custom rootfs archives" in err
+    assert _untouched()
+    with pytest.raises(UnsupportedOperationError, match="Reinstall the"):
+        ProotDistro().reset_container("box")
 
 
 def test_the_api_calls_it_unsupported(archive):
     ProotDistro().install(archive, name="box")
-    with pytest.raises(UnsupportedOperationError, match="image archive"):
+    with pytest.raises(UnsupportedOperationError, match="from an archive"):
         ProotDistro().reset_container("box")
     assert os.path.isdir(container_rootfs("box"))
 
@@ -148,7 +196,7 @@ def test_an_archive_from_an_url_is_an_archive_too(
     monkeypatch.setattr(install_service, "download_file", download)
     _install("https://example.invalid/image.tar")
     _reset_fails()
-    assert "installed from an image archive" in capsys.readouterr().err
+    assert FROM_ARCHIVE in capsys.readouterr().err
     assert _untouched()
 
 
@@ -160,11 +208,11 @@ def test_a_backup_carries_the_record_along(archive, tmp_path, capsys):
     command_remove(SimpleNamespace(target="box", verbose=False))
     command_restore(SimpleNamespace(archive=path, verbose=False))
     _reset_fails()
-    assert "installed from an image archive" in capsys.readouterr().err
+    assert FROM_ARCHIVE in capsys.readouterr().err
     assert _untouched()
 
 
-def test_an_image_from_a_registry_is_not_marked(builders):
+def test_an_image_installed_by_its_name_is_recorded_as_such(builders):
     digest, size, diff_id = builders.seed_cached_layer(
         [{"name": "etc/hostname", "type": "file", "data": b"from-image\n"}])
     docker_cache.save_manifest_cache("img:1", ARCH, {
@@ -172,18 +220,19 @@ def test_an_image_from_a_registry_is_not_marked(builders):
     }, "library/img", {"rootfs": {"diff_ids": [diff_id]}})
     _install("img:1")
     with open(container_manifest("box")) as fh:
-        assert "installed_from" not in json.load(fh)
+        assert json.load(fh)["installed_from"] == "image"
     command_reset(SimpleNamespace(container_name="box"))
     assert os.listdir(container_rootfs("box")) and not os.path.exists(
         os.path.join(container_rootfs("box"), "work"))
 
 
-# --- an image that cannot be had, whatever the container came from ----------
+# --- an image that cannot be had -------------------------------------------
 
-def test_a_container_installed_before_the_record_is_kept(archive, capsys):
+def test_an_image_the_registry_does_not_have_keeps_the_container(
+        archive, capsys):
     """Regression: the container was removed, then the pull failed."""
     _install(archive)
-    _edit_manifest(lambda data: data.pop("installed_from"))
+    _as_from_a_registry()
     _reset_fails()
     err = capsys.readouterr().err
     assert "The image of container 'box' cannot be obtained: " in err
@@ -194,7 +243,7 @@ def test_a_container_installed_before_the_record_is_kept(archive, capsys):
 
 def test_the_api_keeps_it_as_well(archive):
     _install(archive)
-    _edit_manifest(lambda data: data.pop("installed_from"))
+    _as_from_a_registry()
     with pytest.raises(Exception) as exc:
         ProotDistro().reset_container("box")
     assert exc.value.operation == "reset_container"
@@ -215,7 +264,7 @@ def test_an_unreachable_registry_keeps_the_container(
         raise error
 
     _install(archive)
-    _edit_manifest(lambda data: data.pop("installed_from"))
+    _as_from_a_registry()
     monkeypatch.setattr(pull, "get_auth_token", unreachable)
     messages = []
     with pytest.raises(NetworkFailure):
@@ -231,7 +280,7 @@ def test_a_full_cache_disk_keeps_the_container(archive, monkeypatch, capsys):
         raise OSError(28, "No space left on device")
 
     _install(archive)
-    _edit_manifest(lambda data: data.pop("installed_from"))
+    _as_from_a_registry()
     monkeypatch.setattr(install_service, "require_manifest", full)
     _reset_fails()
     err = capsys.readouterr().err
@@ -245,7 +294,7 @@ def test_ctrl_c_while_the_registry_is_asked_keeps_the_container(
         raise KeyboardInterrupt
 
     _install(archive)
-    _edit_manifest(lambda data: data.pop("installed_from"))
+    _as_from_a_registry()
     monkeypatch.setattr(install_service, "require_manifest", interrupted)
     _reset_fails()
     assert "Aborted by user." in capsys.readouterr().err
@@ -254,8 +303,8 @@ def test_ctrl_c_while_the_registry_is_asked_keeps_the_container(
 
 def test_an_image_without_layers_keeps_the_container(archive, capsys):
     _install(archive)
-    _edit_manifest(lambda data: (data.pop("installed_from"),
-                                 data.update(image_ref="empty:1")))
+    _as_from_a_registry()
+    _edit_manifest(lambda data: data.update(image_ref="empty:1"))
     docker_cache.save_manifest_cache(
         "empty:1", ARCH, {"schemaVersion": 2, "layers": []}, "library/empty",
         {})

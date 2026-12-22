@@ -350,7 +350,7 @@ Two archive formats are supported, auto-detected by reading the first
   Layers are applied in order with
   full whiteout semantics, layer blobs are cached, and `manifest.json`
   is written so `run` works like with a registry-pulled image. `reset`
-  is not available, because it downloads images from a registry.
+  is not available, because it cannot find the archive again.
 
 The container name is derived from the archive filename by stripping
 known extensions (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`,
@@ -1222,14 +1222,24 @@ Container 'ubuntu' was removed, but its new copy was not installed. Install it a
 ```
 
 The image reference and target architecture are read from
-`containers/<name>/manifest.json`. If that file is missing, the command
-exits with an error — reset is supported for OCI image installs only
-(plain rootfs tarballs cannot be re-pulled). The recorded image must be a
-registry image: a local file path or URL found there is refused.
+`containers/<name>/manifest.json`. The recorded image must be a registry
+image: a local file path or URL found there is refused.
 
-A container installed from an image archive cannot be reset either,
-because `reset` downloads images from a registry. To start over, remove
-the container and install the archive again.
+**Containers installed from an archive cannot be reset.** PRoot-Distro is
+unable to discover custom rootfs archives, so the command exits with an
+error and the container is not changed. This applies to rootfs tarballs
+and image archives, from a file or a URL. Reinstall such a container
+manually:
+
+```
+proot-distro remove mybox
+proot-distro install --name mybox /path/to/archive.tar.gz
+```
+
+Version 5.12.0 and older did not record whether an image came from an
+archive or was built on your device. A container they installed from a
+built image can be reset only while that same image is in the cache. If
+you removed or rebuilt the image, reinstall the container manually.
 
 | Option | Description |
 |---|---|
@@ -1375,8 +1385,8 @@ configuration files.
   installed from a `raw` archive has no `run`. For containers with an
   unusual directory layout, such as `termux/termux-docker`, only `oci`
   works.
-- `reset` is not available for a container installed from such an archive.
-  To start over, remove it and install the archive again.
+- `reset` is not available for a container installed from an archive. To
+  start over, remove it and install the archive again.
 - `restore` accepts only the `normal` type.
 - `oci` needs free space for a temporary copy of the compressed container.
   It is removed automatically.
@@ -1727,8 +1737,8 @@ the image has `/etc/`:
   Android's UID-based permissions work inside the container.
 
 The full OCI manifest and image config are saved to
-`containers/<name>/manifest.json`. This lets `reset` re-pull the
-exact same image later, and `run` know what to execute by default.
+`containers/<name>/manifest.json`. This lets `reset` pull the image
+again later, and `run` know what to execute by default.
 
 A **local archive** also can be used with `install` command:
 

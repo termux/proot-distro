@@ -151,11 +151,26 @@ def _parse_manifest(body: bytes, ct: str, ref: str) -> dict:
     """The manifest document *body*, with its media type under `_ct`."""
     data = decode_json_object(body, f"Fetching manifest {ref}")
     # Prefer the Content-Type header; fall back to the mediaType field.
+    # The key stays in the document, so every image that came from a
+    # registry has it in the manifest cache and in manifest.json: see
+    # is_registry_manifest() before changing that.
     media = data.get("mediaType", "")
     data["_ct"] = ct.split(";")[0].strip() or (
         media if isinstance(media, str) else ""
     )
     return data
+
+
+def is_registry_manifest(manifest: dict) -> bool:
+    """Whether a stored image manifest was fetched from a registry.
+
+    _parse_manifest() is the only place that adds `_ct`, and it has done
+    so in every release that installs images. A manifest without it was
+    read out of an image archive, or made by `build`, and is stored the
+    way it was found. `reset` tells by this what a container installed
+    before manifest.json recorded it came from.
+    """
+    return "_ct" in manifest
 
 
 def _get_manifest(
@@ -442,7 +457,8 @@ def _close_all(fds) -> None:
 
 
 def pull_image(
-    image_ref: str, rootfs_fd: int, arch: str, insecure: bool = False
+    image_ref: str, rootfs_fd: int, arch: str, insecure: bool = False,
+    resolved=None,
 ) -> dict:
     """Pull an OCI/Docker image into the tree *rootfs_fd* names.
 
@@ -471,6 +487,10 @@ def pull_image(
     HTTPS, an untrusted certificate or an HTTP-only registry surfaces a
     RuntimeError pointing the user at ``--allow-insecure``.
 
+    *resolved* is the (manifest, image_config) require_manifest() returned
+    for the same image. It is used as it is, and the cache is not asked
+    again: another command may have removed or replaced the entry.
+
     Returns ``{"manifest": ..., "image_config": ...}``. The caller is
     expected to persist these into ``containers/<name>/manifest.json``
     so `run`, `reset`, and `login` can later read image_config.
@@ -485,7 +505,10 @@ def pull_image(
     # finally, on every path out including a failed download.
     usable: dict = {}
 
-    manifest, image_config = _cached_manifest(image_ref, ref, arch)
+    manifest, image_config = (
+        resolved if resolved is not None
+        else _cached_manifest(image_ref, ref, arch)
+    )
     # Docker Hub is verified HTTPS whatever --allow-insecure says; decided
     # here, once, so no request below can be made on the insecure opener.
     insecure = insecure_for(ref.registry, insecure)
@@ -498,26 +521,29 @@ def pull_image(
         _close_all(usable.values())
 
 
-def require_manifest(image_ref: str, arch: str, insecure: bool = False):
-    """Have the image's manifest in the cache, or raise as pull_image does.
+def require_manifest(
+    image_ref: str, arch: str, insecure: bool = False
+) -> tuple:
+    """Return the image's (manifest, image_config), or raise as a pull does.
 
     For `reset`, which removes a container before it pulls the image
     again: an image that no registry has, or a registry that cannot be
     reached, has to be found out while the container is still there. The
-    pull that follows takes the manifest from the cache, so the registry
-    is asked for it once.
+    pull that follows is given the answer (pull_image(resolved=...)), so
+    the registry is asked for it once.
 
     The layers are not looked at. One that then cannot be downloaded
     still fails the pull.
     """
     ref = parse_reference(image_ref)
-    manifest, _image_config = _cached_manifest(image_ref, ref, arch)
+    manifest, image_config = _cached_manifest(image_ref, ref, arch)
     if manifest is None:
-        manifest, _image_config, _auth, _base = _fetch_manifest(
+        manifest, image_config, _auth, _base = _fetch_manifest(
             image_ref, ref, arch, insecure_for(ref.registry, insecure)
         )
     if not manifest_layers(manifest, image_ref):
         raise RuntimeError(_no_layers_msg(image_ref))
+    return manifest, image_config
 
 
 def _no_layers_msg(image_ref: str) -> str:

@@ -62,7 +62,7 @@ from proot_distro.locking import CACHE_WRITER_WAIT, CacheLock, ContainerLock
 from proot_distro.arch import get_device_cpu_arch, normalize_arch
 from proot_distro.names import NAME_RULE_HINT, is_valid_name
 from proot_distro.paths import (
-    FROM_ARCHIVE, INSTALLED_FROM, container_is_installed,
+    FROM_ARCHIVE, FROM_IMAGE, INSTALLED_FROM, container_is_installed,
 )
 from proot_distro.sysdata import setup_fake_sysdata
 from proot_distro.helpers.docker import (
@@ -287,14 +287,17 @@ def _is_regular_at(dir_fd: int, name: str) -> bool:
 
 
 def _require_image(install_name, image_ref, dist_arch, allow_insecure,
-                   context) -> None:
-    """Make sure *image_ref* can be had before its container is removed.
+                   context) -> tuple:
+    """Get *image_ref*'s manifest before its container is removed.
 
-    Raises what the pull would. The container is untouched then, and the
-    user is told so: the failures of a later step do cost it.
+    Returns (manifest, image_config) for pull_image(resolved=...). Raises
+    what the pull would. The container is untouched then, and the user is
+    told so: the failures of a later step do cost it.
     """
     try:
-        require_manifest(image_ref, dist_arch, insecure=allow_insecure)
+        return require_manifest(
+            image_ref, dist_arch, insecure=allow_insecure
+        )
     except KeyboardInterrupt as exc:
         clear_bar()
         context.error(
@@ -343,14 +346,17 @@ def _run_install(
     # container exists), leftovers that are no container (refused by
     # refuse_leftovers, with the command that clears them), or nothing.
     installed_now = container_is_installed(install_name, raise_errors=True)
+    resolved = None
     if replace is not None:
         if not installed_now:
             raise NotFoundFailure(
                 f"container '{install_name}' is not installed."
             )
-        if local_path is None and url is None:
-            _require_image(install_name, image_ref, dist_arch,
-                           allow_insecure, context)
+        if replace.find_image is not None:
+            resolved = replace.find_image()
+        elif local_path is None and url is None:
+            resolved = _require_image(install_name, image_ref, dist_arch,
+                                      allow_insecure, context)
         context.info(
             f"Removing the old container '{install_name}'...",
             phase="install", resource=install_name,
@@ -443,8 +449,12 @@ def _run_install(
                 tmp_archive, rootfs_fd, dist_arch, context,
             )
         else:
+            # What was obtained before the old container was removed is
+            # what is installed, whatever has happened to the cache since.
+            known = {} if resolved is None else {"resolved": resolved}
             metadata = pull_image(
-                image_ref, rootfs_fd, dist_arch, insecure=allow_insecure
+                image_ref, rootfs_fd, dist_arch, insecure=allow_insecure,
+                **known,
             )
 
         # Write manifest.json when metadata is available (Docker pull
@@ -458,12 +468,15 @@ def _run_install(
                 "arch": metadata.get("arch") or dist_arch,
                 "manifest": metadata.get("manifest", {}),
                 "image_config": metadata.get("image_config", {}),
+                # The reference of an archive is what the archive calls
+                # itself. No registry need have that image, or it has
+                # another one under the name, so `reset` must not go by
+                # it.
+                INSTALLED_FROM: (
+                    FROM_IMAGE if local_path is None and url is None
+                    else FROM_ARCHIVE
+                ),
             }
-            if local_path is not None or url is not None:
-                # The reference is what the archive calls itself. No
-                # registry need have that image, or it has another one
-                # under the name, so `reset` must not go by it.
-                manifest_data[INSTALLED_FROM] = FROM_ARCHIVE
             try:
                 with atomic_write_at(container_fd, "manifest.json",
                                      "w") as fh:

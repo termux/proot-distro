@@ -915,8 +915,9 @@ HELP_PAGES = {
             "new one is written. If the reset fails after that, it tells "
             "you how to install the container again."
             "\n\n"
-            "Works only with containers installed from a registry, not "
-            "from an archive."
+            "A container installed from an archive cannot be reset, "
+            "because custom rootfs archives cannot be discovered. Remove "
+            "the container and install the archive again."
         ),
         "options": [
             ("-h, --help", "Show this help."),

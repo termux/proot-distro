@@ -338,10 +338,13 @@ def open_container_manifest(name: str):
         os.close(dir_fd)
 
 
-# The key of manifest.json that install sets, and its value, when the image
-# came from a local archive or an URL instead of a registry.
+# The key of manifest.json that says what install made the container from:
+# an image archive (a local file or an URL), or an image named by its
+# reference (pulled from a registry, or built on this device). Containers
+# installed by version 5.12.0 and older do not have it.
 INSTALLED_FROM = "installed_from"
 FROM_ARCHIVE = "archive"
+FROM_IMAGE = "image"
 
 
 def read_container_manifest(name: str) -> dict:
@@ -415,8 +418,8 @@ def container_image_config(name: str) -> dict:
     return manifest_image_config(data)
 
 
-def container_image_origin(name: str) -> tuple:
-    """Return (image_ref, arch) a container was installed from, as strings.
+def manifest_image_origin(data: dict) -> tuple:
+    """Return (image_ref, arch) out of a manifest payload, as strings.
 
     Each field is answered independently: '' for one that is absent and
     for one that is present but is not a string, which is the same thing
@@ -434,26 +437,22 @@ def container_image_origin(name: str) -> tuple:
     guest-writable on Termux, so a running session chooses what these
     two say.
     """
-    try:
-        data = read_container_manifest(name)
-    except (OSError, ValueError):
-        return "", ""
     ref, arch = data.get("image_ref"), data.get("arch")
     return (ref if isinstance(ref, str) else "",
             arch if isinstance(arch, str) else "")
 
 
-def container_is_from_archive(name: str) -> bool:
-    """Whether manifest.json says the image came out of an archive.
+def container_image_origin(name: str) -> tuple:
+    """Return (image_ref, arch) a container was installed from, as strings.
 
-    Containers installed before that was recorded, and any whose manifest
-    a guest has rewritten, answer False.
+    See manifest_image_origin(). Both are '' when there is no manifest,
+    or none that can be read.
     """
     try:
         data = read_container_manifest(name)
     except (OSError, ValueError):
-        return False
-    return data.get(INSTALLED_FROM) == FROM_ARCHIVE
+        return "", ""
+    return manifest_image_origin(data)
 
 
 def container_from_spec(spec: str):
