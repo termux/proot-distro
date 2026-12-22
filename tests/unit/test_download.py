@@ -857,6 +857,66 @@ def test_a_redirect_target_is_quoted_in_the_message():
     assert "\x1b" not in str(exc.value)
 
 
+def _flaky(failures, status=503):
+    """An opener whose /x redirects to /y, which fails *failures* times."""
+    class _Flaky(_Canned):
+        def _answer(self, req):
+            if req.full_url.endswith("/y") and self.seen.count(
+                    req.full_url) < failures:
+                self.routes = dict(routes, **{
+                    req.full_url: (status, None, b"")})
+            else:
+                self.routes = routes
+            return super()._answer(req)
+
+        http_open = https_open = _answer
+
+    routes = {"https://a.example/x": (302, "https://b.example/y", b""),
+              "https://b.example/y": (200, None, b"at last")}
+    opener = download.http_opener()
+    canned = _Flaky(routes)
+    opener.add_handler(canned)
+    return opener, canned
+
+
+def test_a_retried_request_is_not_taken_for_a_redirect_loop():
+    # Regression: urllib counts redirects on the request, and the request
+    # is the same one on every attempt. The fifth redirect to one place
+    # was refused as an infinite loop, so the last attempt could not
+    # succeed, and an "infinite loop" 302 hid what had been failing.
+    opener, canned = _flaky(4)
+    req = download.new_request("https://a.example/x")
+
+    def attempt():
+        with opener.open(req) as resp:
+            return resp.read()
+
+    assert download.retry_http(
+        attempt, what="x", retry_delay=0, on_retry=None) == b"at last"
+    assert canned.seen.count("https://a.example/x") == 5
+
+
+def test_a_retried_request_ends_in_the_failure_it_met():
+    opener, _canned = _flaky(99)
+    req = download.new_request("https://a.example/x")
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        download.retry_http(lambda: opener.open(req), what="x",
+                            retry_delay=0, on_retry=None)
+    assert exc.value.code == 503
+    exc.value.close()
+
+
+def test_a_redirect_loop_is_still_stopped():
+    opener = download.http_opener()
+    canned = _Canned({"https://a.example/x": (302, "/y", b""),
+                      "https://a.example/y": (302, "/x", b"")})
+    opener.add_handler(canned)
+    with pytest.raises(urllib.error.HTTPError, match="infinite loop") as exc:
+        opener.open("https://a.example/x")
+    exc.value.close()
+    assert len(canned.seen) <= 12
+
+
 def test_the_opener_speaks_only_http_and_https():
     for url in ("file:///etc/passwd", "ftp://a.example/x", "data:,hi"):
         with pytest.raises(urllib.error.URLError, match="unknown url type"):

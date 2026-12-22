@@ -358,6 +358,13 @@ class _Opener(urllib.request.OpenerDirector):
     the caller passes one. urllib's own default is the socket module's,
     which is none at all. A redirect's hop is opened with the timeout of
     the request it answers, so the whole chain has it.
+
+    And it is where a request sent again starts over. urllib counts the
+    redirects it followed on the request itself, to stop at a loop, and
+    retry_http opens one request up to five times: a server redirecting
+    each attempt to the same place had the fifth refused as an infinite
+    loop, a 302 reported in place of the failure being retried. Only a
+    hop keeps the count, which urllib marks as unverifiable.
     """
 
     def open(self, fullurl, data=None, timeout=_DEFAULT_TIMEOUT):
@@ -367,6 +374,8 @@ class _Opener(urllib.request.OpenerDirector):
             # What OpenerDirector.open() would build, built the way every
             # other request is, so a URL that does not parse says so.
             fullurl, data = new_request(fullurl, data=data), None
+        if not fullurl.unverifiable:
+            fullurl.__dict__.pop("redirect_dict", None)
         try:
             return super().open(fullurl, data, timeout)
         except ValueError as exc:
