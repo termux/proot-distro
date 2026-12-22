@@ -1236,6 +1236,18 @@ proot-distro remove mybox
 proot-distro install --name mybox /path/to/archive.tar.gz
 ```
 
+**Images you built yourself** are taken from the cache. If you built the
+image again, the reset installs the new one. If the image is no longer in
+the cache, for example after `clear-cache`, the reset works only when you
+have pushed the image and the registry still has exactly the same one.
+Otherwise the container is not changed. Build the image again, then reset
+the container:
+
+```
+proot-distro build -t myapp:1.0 ./mycontext
+proot-distro reset myapp
+```
+
 Version 5.12.0 and older did not record whether an image came from an
 archive or was built on your device. A container they installed from a
 built image can be reset only while that same image is in the cache. If
@@ -1606,7 +1618,8 @@ reported.
 
 After `clear-cache`, the next `install` (or `reset`) of an image
 requires network access again, and layers must be re-downloaded and
-re-verified.
+re-verified. Images you built yourself have to be built again, unless you
+pushed them to a registry.
 
 To reclaim the space taken by a single image instead of the whole
 cache, use

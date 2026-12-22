@@ -125,7 +125,7 @@ class Replacement:
     it, so the user was not told the old one was gone.
 
     *find_image*, when given, is how install gets the image to build the
-    new container from, in place of asking the registry for it: called
+    new container from, in place of asking for it by its name: called
     without arguments while the cache is locked and the old container is
     still there, it returns (manifest, image_config) or raises.
     """

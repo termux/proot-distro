@@ -33,6 +33,7 @@
 # part-way leaves no container behind, only a staging directory that the
 # next install, restore or clear-cache sweeps.
 
+import functools
 import json
 import os
 import re
@@ -51,6 +52,8 @@ from proot_distro.operation_errors import (
     IntegrityFailure,
     NotFoundFailure,
     OperationFailure,
+    UnsupportedFailure,
+    attach_recovery,
 )
 from proot_distro.operations import layer_gc
 from proot_distro.operations.context import OperationContext
@@ -286,18 +289,20 @@ def _is_regular_at(dir_fd: int, name: str) -> bool:
     return stat.S_ISREG(st.st_mode)
 
 
-def _require_image(install_name, image_ref, dist_arch, allow_insecure,
-                   context) -> tuple:
-    """Get *image_ref*'s manifest before its container is removed.
+def _require_image(install_name, find_image, context) -> tuple:
+    """Get the image for a container before the old one is removed.
 
-    Returns (manifest, image_config) for pull_image(resolved=...). Raises
-    what the pull would. The container is untouched then, and the user is
-    told so: the failures of a later step do cost it.
+    Returns what *find_image* does, (manifest, image_config), for
+    pull_image(resolved=...). Raises what the pull would. The container is
+    untouched then, and the user is told so: the failures of a later step
+    do cost it. An UnsupportedFailure is a message whole, and is left for
+    the caller to print.
     """
     try:
-        return require_manifest(
-            image_ref, dist_arch, insecure=allow_insecure
-        )
+        return find_image()
+    except UnsupportedFailure:
+        clear_bar()
+        raise
     except KeyboardInterrupt as exc:
         clear_bar()
         context.error(
@@ -316,9 +321,14 @@ def _require_image(install_name, image_ref, dist_arch, allow_insecure,
             f"Container '{install_name}' was not changed.",
             phase="install", resource=install_name,
         )
+        hint = getattr(exc, "recovery", None)
+        if hint:
+            context.error(hint, phase="install", resource=install_name)
         failure = (exc if isinstance(exc, RuntimeError)
                    else OperationFailure(str(exc)))
         failure.reported = True
+        if hint:
+            attach_recovery(failure, hint)
         if failure is exc:
             raise
         raise failure from exc
@@ -352,11 +362,15 @@ def _run_install(
             raise NotFoundFailure(
                 f"container '{install_name}' is not installed."
             )
-        if replace.find_image is not None:
-            resolved = replace.find_image()
-        elif local_path is None and url is None:
-            resolved = _require_image(install_name, image_ref, dist_arch,
-                                      allow_insecure, context)
+        if local_path is None and url is None:
+            resolved = _require_image(
+                install_name,
+                replace.find_image or functools.partial(
+                    require_manifest, image_ref, dist_arch,
+                    insecure=allow_insecure,
+                ),
+                context,
+            )
         context.info(
             f"Removing the old container '{install_name}'...",
             phase="install", resource=install_name,

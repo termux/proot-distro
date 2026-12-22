@@ -62,7 +62,8 @@ def attach_recovery(exc: BaseException, note: str) -> None:
 
     For a failure that has cost the user something beyond the operation
     itself: a reset or a restore that removed the old container before it
-    failed. The CLI prints the note as an error line of its own; the API
+    failed. Also for one whose own message cannot say what would help: a
+    reset that finds no image, when the image was built locally. The CLI prints the note as an error line of its own; the API
     worker appends it to the message of the error it raises, and adds it
     to the message of a cancellation (_api_worker.py), so a caller that
     reads no events learns it too. An exception that takes no attributes

@@ -322,6 +322,14 @@ def env(tmp_path_factory):
                          ("takenbox", tls_taken)):
             pd.build(context, tags=[ref], install_as=box)
             pd.remove_image(ref)
+        # What these registries serve is not the image that was built, and
+        # reset accepts that only for a container that was pulled. So the
+        # two that get as far as a layer say that they were.
+        for box in ("badbox", "takenbox"):
+            record = runtime / "containers" / box / "manifest.json"
+            stored = json.loads(record.read_text())
+            stored["manifest"]["_ct"] = stored["manifest"]["mediaType"]
+            record.write_text(json.dumps(stored))
     arch = pd.list_images()[0].architecture
     layer, layer_digest, diff_id = builders.make_layer_blob(
         builders.rootfs_members()

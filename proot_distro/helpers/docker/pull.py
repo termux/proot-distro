@@ -522,7 +522,7 @@ def pull_image(
 
 
 def require_manifest(
-    image_ref: str, arch: str, insecure: bool = False
+    image_ref: str, arch: str, insecure: bool = False, accept=None,
 ) -> tuple:
     """Return the image's (manifest, image_config), or raise as a pull does.
 
@@ -534,12 +534,17 @@ def require_manifest(
 
     The layers are not looked at. One that then cannot be downloaded
     still fails the pull.
+
+    *accept*, when given, is called with the manifest the registry has
+    answered with, and raises for one that will not do. It is not cached
+    then: the name would stand for it in every later command.
     """
     ref = parse_reference(image_ref)
     manifest, image_config = _cached_manifest(image_ref, ref, arch)
     if manifest is None:
         manifest, image_config, _auth, _base = _fetch_manifest(
-            image_ref, ref, arch, insecure_for(ref.registry, insecure)
+            image_ref, ref, arch, insecure_for(ref.registry, insecure),
+            accept,
         )
     if not manifest_layers(manifest, image_ref):
         raise RuntimeError(_no_layers_msg(image_ref))
@@ -598,11 +603,12 @@ def _cached_pin(image_ref: str, ref, arch: str) -> tuple:
     return manifest, image_config
 
 
-def _fetch_manifest(image_ref, ref, arch, insecure) -> tuple:
+def _fetch_manifest(image_ref, ref, arch, insecure, accept=None) -> tuple:
     """Get an image's manifest and config from its registry and cache them.
 
     Returns (manifest, image_config, auth, base), the last two being what
-    the layers can then be downloaded with.
+    the layers can then be downloaded with. See require_manifest() for
+    *accept*.
     """
     try:
         manifest, auth, base, documents = _resolve_single_manifest(
@@ -639,6 +645,8 @@ def _fetch_manifest(image_ref, ref, arch, insecure) -> tuple:
                 ) from net_err
         log_error(f"No cached manifest found for '{image_ref}' ({arch}).")
         raise NetworkFailure(f"Network error: {net_err}") from net_err
+    if accept is not None:
+        accept(manifest)
     if not ref.digest:
         image_config = _fetch_config_blob(
             ref.repo, cfg_digest, auth, base, insecure

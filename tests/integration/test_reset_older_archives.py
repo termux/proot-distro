@@ -23,7 +23,8 @@ from proot_distro.commands.reset import command_reset
 from proot_distro.constants import CONTAINERS_DIR
 from proot_distro.helpers.docker import transport
 from proot_distro.helpers.docker.cache import (
-    load_manifest_cache, manifest_cache_path, save_manifest_cache,
+    layer_cache_path, load_manifest_cache, manifest_cache_path,
+    save_manifest_cache,
 )
 from proot_distro.helpers.docker.pull import is_registry_manifest
 from proot_distro.helpers.oci_writer import (
@@ -216,6 +217,17 @@ def test_a_built_image_that_is_gone_or_another_one_is_not(
         os.unlink(manifest_cache_path(ref, ARCH))
     else:
         _build(builders, ref, b"built again\n")
+    assert _refused(capsys)
+    assert registry.seen() == []
+
+
+def test_an_image_with_a_missing_layer_is_gone_as_well(
+        builders, registry, ref, capsys):
+    """Regression: the container was lost, no registry had the layer."""
+    _build(builders, ref)
+    _install(ref)
+    _make_older()
+    os.unlink(layer_cache_path(_stored()["manifest"]["layers"][0]["digest"]))
     assert _refused(capsys)
     assert registry.seen() == []
 

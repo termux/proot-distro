@@ -20,11 +20,17 @@
 
 """Shared OCI-backed container reset service."""
 
-from proot_distro.arch import get_device_cpu_arch
+import functools
+
+from proot_distro.arch import get_device_cpu_arch, normalize_arch
 from proot_distro.constants import PROGRAM_NAME
 from proot_distro.container_staging import Replacement
-from proot_distro.helpers.docker.cache import load_manifest_cache
-from proot_distro.helpers.docker.pull import is_registry_manifest
+from proot_distro.helpers.docker.cache import (
+    blob_present, load_manifest_cache, manifest_config_digest, manifest_layers,
+)
+from proot_distro.helpers.docker.pull import (
+    is_registry_manifest, require_manifest,
+)
 from proot_distro.helpers.docker.refs import InvalidReference, parse_reference
 from proot_distro.locking import ContainerLock
 from proot_distro.message import quote_path
@@ -69,6 +75,107 @@ def _from_archive_or_build(name):
     )
 
 
+def _build_command(image_ref, arch):
+    """The command that puts a locally built image back into the cache."""
+    option = ("" if arch == get_device_cpu_arch()
+              else f" --architecture {quote_path(arch)}")
+    return f"'{PROGRAM_NAME} build{option} -t {quote_path(image_ref)} PATH'"
+
+
+def _build_is_gone(name, image_ref, arch, found=""):
+    """The refusal for a container whose locally built image is gone."""
+    return UnsupportedFailure(
+        f"container '{name}' cannot be reset. Its image "
+        f"'{quote_path(image_ref)}' was built locally and is no longer in "
+        f"the cache{found}. Build it again with "
+        f"{_build_command(image_ref, arch)}, then reset the container."
+    )
+
+
+def _content(manifest, image_ref):
+    """What makes an image the image it is, or None for a broken manifest.
+
+    The digests of its config and its layers: they cover every byte of it.
+    The manifests themselves can differ, in the media type a pull adds or
+    in how a registry or another client writes the same image down.
+    """
+    config = manifest_config_digest(manifest)
+    try:
+        layers = manifest_layers(manifest, image_ref)
+    except RuntimeError:
+        return None
+    if not config or not layers:
+        return None
+    return config, [layer["digest"] for layer in layers]
+
+
+def _layers_are_cached(manifest, image_ref):
+    """Whether *manifest*'s layers are all here. No registry has them."""
+    try:
+        layers = manifest_layers(manifest, image_ref)
+        return bool(layers) and all(
+            blob_present(layer["digest"]) for layer in layers)
+    except RuntimeError:
+        return False
+
+
+def _find_same(name, image_ref, arch, manifest):
+    """Get the image of a container that does not say what it came from.
+
+    Only the very image it was made from will do, and only out of the
+    cache: a registry is not asked about what may have been an archive.
+    """
+    cached, _repo, image_config = load_manifest_cache(image_ref, arch)
+    if cached != manifest or not _layers_are_cached(cached, image_ref):
+        raise _from_archive_or_build(name)
+    return cached, image_config
+
+
+def _find_built(name, image_ref, arch, manifest, ask_registry=True):
+    """Get the image of a container made from a locally built one.
+
+    The name belongs to the image only on this device. So what a build
+    has left under it in the cache will do, a later build included. An
+    image from a registry, cached or not, has to be the one the container
+    was made from: it is there when the user has pushed it, and otherwise
+    the name is someone else's.
+
+    Without *ask_registry* None is returned when the cache has no answer.
+    """
+    wanted = _content(manifest, image_ref)
+
+    def accept(found):
+        if wanted is None or _content(found, image_ref) != wanted:
+            raise _build_is_gone(
+                name, image_ref, arch,
+                ", and the registry has a different image under that name")
+
+    cached, _repo, image_config = load_manifest_cache(image_ref, arch)
+    if isinstance(cached, dict) and is_registry_manifest(cached):
+        accept(cached)
+        return cached, image_config
+    if cached is not None:
+        if not _layers_are_cached(cached, image_ref):
+            raise _build_is_gone(name, image_ref, arch)
+        return cached, image_config
+    if not ask_registry:
+        return None
+    try:
+        return require_manifest(image_ref, arch, accept=accept)
+    except UnsupportedFailure:
+        raise
+    except (OSError, RuntimeError) as exc:
+        # The registry has no such image, wants a login for it, or cannot
+        # be reached. Its answer says nothing about a local build.
+        attach_recovery(
+            exc,
+            f"The image '{quote_path(image_ref)}' was built locally and is "
+            f"no longer in the cache. Build it again with "
+            f"{_build_command(image_ref, arch)}, then reset the container."
+        )
+        raise
+
+
 def _origin(name):
     """Return ``(image_ref, arch, find_image)`` to reinstall *name* from.
 
@@ -89,13 +196,16 @@ def _origin(name):
     and reset would have removed the container for nothing, or it has
     someone else's under that name.
 
-    Version 5.12.0 and older did not record which it was. What they stored
-    still tells: a manifest that has layers and did not come from a
-    registry (is_registry_manifest) was read out of an archive, or made by
-    `build` on this device. Those two look the same. So such a container
-    is reset only while the cache has, under its name, the very image it
-    was made from. Then the result is right whichever it was, and no other
-    image, from a registry or a later build, can take its place.
+    The name of an image built on this device is no better once the image
+    has left the cache, so it is not simply asked for either (_find_built).
+    Its manifest is one that has layers and did not come from a registry
+    (is_registry_manifest).
+
+    Version 5.12.0 and older did not record an archive, and the manifest
+    of one looks the same as that of a built image. A container they made
+    from either is reset only while the cache has, under its name, the
+    very image it was made from (_find_same). Then the result is right
+    whichever it was, and no other image can take its place.
     """
     if not container_is_installed(name, raise_errors=True):
         raise NotFoundFailure(f"container '{name}' is not installed.")
@@ -111,37 +221,39 @@ def _origin(name):
         raise _from_archive(name)
     image_ref, architecture = manifest_image_origin(data)
     try:
-        parse_reference(image_ref)
-        usable = True
+        ref = parse_reference(image_ref)
     except InvalidReference:
-        usable = False
+        ref = None
 
     manifest = data.get("manifest")
-    if (source != FROM_IMAGE and isinstance(manifest, dict)
-            and manifest.get("layers")
-            and not is_registry_manifest(manifest)):
-        if not usable:
-            # A built image always has a name. An archive need not, and
-            # one installed from an URL had the URL recorded for it.
-            raise _from_archive(name)
-
-        def find_image():
-            cached, _repo, image_config = load_manifest_cache(
-                image_ref, architecture or get_device_cpu_arch()
-            )
-            if cached != manifest:
-                raise _from_archive_or_build(name)
-            return cached, image_config
-
-        find_image()
-        return image_ref, architecture, find_image
+    pulled = not (isinstance(manifest, dict) and manifest.get("layers")
+                  and not is_registry_manifest(manifest))
+    # A built image has a name, and the name is a tag. An archive need not
+    # have one, may be named by a digest, and had the URL it was
+    # downloaded from recorded for it.
+    named_by_tag = ref is not None and not ref.digest
+    if not pulled and source != FROM_IMAGE and not named_by_tag:
+        raise _from_archive(name)
+    if not pulled and named_by_tag:
+        # As install reads it, so that both mean the same cache entry.
+        arch = (normalize_arch(architecture) or architecture
+                or get_device_cpu_arch())
+        if source == FROM_IMAGE:
+            find = functools.partial(
+                _find_built, name, image_ref, arch, manifest)
+            find(ask_registry=False)
+        else:
+            find = functools.partial(
+                _find_same, name, image_ref, arch, manifest)
+            find()
+        return image_ref, architecture, find
 
     if not image_ref:
         raise UnsupportedFailure(
             f"container '{name}' has no OCI manifest. Reset is supported "
             f"for OCI images only."
         )
-    if not usable:
+    if ref is None:
         raise UnsupportedFailure(
             f"container '{name}' records '{quote_path(image_ref)}', which is "
             "not a registry image reference. Reset only reinstalls images "
