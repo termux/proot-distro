@@ -2,6 +2,7 @@
 # cache storage, and OCI image-layout tarball writing.
 
 import hashlib
+import io
 import json
 import os
 import tarfile
@@ -86,3 +87,34 @@ def test_write_oci_archive_missing_blob_raises(tmp_path):
     out = str(tmp_path / "img.oci.tar")
     with pytest.raises(RuntimeError):
         oci_writer.write_oci_archive(out, manifest, config, "x:1")
+
+
+def test_write_image_layout_takes_layers_from_anywhere(tmp_path):
+    blob = b"a layer that is in no cache"
+    digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+    manifest, config = oci_writer.build_manifest_and_config(
+        {"config": {"Cmd": ["sh"]}},
+        [{"digest": digest, "size": len(blob), "diff_id": digest,
+          "media_type": "application/x-test"}],
+        "arm64",
+    )
+    assert manifest["layers"][0]["mediaType"] == "application/x-test"
+    asked = []
+
+    def add_layer(tf, layer, arcname):
+        asked.append((layer["digest"], arcname))
+        tf.addfile(oci_writer.blob_member(arcname, len(blob)),
+                   io.BytesIO(blob))
+
+    out = tmp_path / "image.tar"
+    with tarfile.open(str(out), "w") as tf:
+        oci_writer.write_image_layout(
+            tf, manifest, config, "me/app:1", add_layer
+        )
+    name = f"blobs/sha256/{digest[7:]}"
+    assert asked == [(digest, name)]
+    with tarfile.open(str(out)) as tf:
+        assert tf.extractfile(name).read() == blob
+        assert json.load(tf.extractfile("manifest.json"))[0]["RepoTags"] == [
+            "me/app:1"
+        ]

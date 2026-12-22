@@ -26,7 +26,6 @@
 # --output; container install per --install-as).
 
 import os
-import re
 from collections.abc import Mapping
 from contextlib import ExitStack
 
@@ -59,7 +58,8 @@ from proot_distro.helpers.oci_writer import (
     write_oci_archive_fileobj,
 )
 from proot_distro.helpers.docker import (
-    ARCH_TO_DOCKER, InvalidReference, parse_tag_reference, with_explicit_tag,
+    ARCH_TO_DOCKER, InvalidReference, fit_path_component,
+    parse_tag_reference, with_explicit_tag,
 )
 from proot_distro.names import is_valid_name
 from proot_distro.names import NAME_RULE_HINT
@@ -587,25 +587,15 @@ def _discard_build_tmp(engine, tmp_root, tmp_root_fd, *, interrupted):
 def _derive_tag_from_path(build_dir, dockerfile):
     """Pick a default tag based on the build context basename.
 
-    Made to fit the reference grammar rather than merely checked against
-    it: lowercase, anything outside [a-z0-9._-] turned into '-', a run of
-    separators Docker does not allow ('._', '_-', '___') collapsed into one
-    '-' as runs of '-' always were, and none left at either end. A
-    directory called `app_` or `my._app` used to produce a tag no registry
-    would take.
+    Made to fit the reference grammar (fit_path_component) rather than
+    merely checked against it. A directory called `app_` or `my._app` used
+    to produce a tag no registry would take.
     """
     base = os.path.basename(os.path.abspath(build_dir).rstrip("/"))
     if not base or base in (".", ".."):
         if dockerfile and dockerfile != "-":
             base = os.path.basename(os.path.dirname(os.path.abspath(dockerfile)))
-    base = re.sub(r"[^a-z0-9_.\-]", "-", base.lower())
-    base = re.sub(
-        r"[._-]+",
-        lambda m: (m.group() if re.fullmatch(r"[._]|__|-+", m.group())
-                   else "-"),
-        base,
-    )
-    base = re.sub(r"-+", "-", base).strip("._-")
+    base = fit_path_component(base)
     tag = f"{base}:latest"
     try:
         parse_tag_reference(tag)

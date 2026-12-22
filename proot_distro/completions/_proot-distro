@@ -217,6 +217,8 @@ _proot_distro() {
                         '(-v --verbose -q --quiet)'{-q,--quiet}'[suppress non-error output]' \
                         '(-o --output)'{-o,--output}'[write archive to FILE instead of stdout]:file:_files' \
                         '(-c --compress)'{-c,--compress}'[compression algorithm]:type:(gzip bzip2 xz zstd none)' \
+                        '--type[kind of archive to write]:type:(normal oci raw)' \
+                        '(-t --tag)'{-t,--tag}'[image name, with --type oci]:name:' \
                         '1:container:_proot_distro_containers'
                     ;;
 

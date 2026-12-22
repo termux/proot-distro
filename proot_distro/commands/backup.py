@@ -58,7 +58,9 @@ def command_backup(args) -> None:
             args.container_name,
             output_path=output_path,
             output_file=output_file,
+            archive_type=getattr(args, "archive_type", "normal"),
             compression=getattr(args, "compression", None),
+            tag=getattr(args, "tag", None),
             context=OperationContext(verbose=getattr(args, "verbose", False)),
         )
     except (

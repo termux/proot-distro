@@ -346,10 +346,11 @@ Two archive formats are supported, auto-detected by reading the first
   for this format (so `reset` and `run` are not available).
 - **OCI image layout** — a tar archive that contains an `oci-layout`
   file at its root (as produced by `docker save`, `skopeo copy
-  oci-archive:`, or similar tools). Layers are applied in order with
+  oci-archive:`, `proot-distro backup --type oci`, or similar tools).
+  Layers are applied in order with
   full whiteout semantics, layer blobs are cached, and `manifest.json`
-  is written so `reset` and `run` work like with a registry-pulled
-  image.
+  is written so `run` works like with a registry-pulled image. `reset`
+  downloads the image by its name from a registry, not from the archive.
 
 The container name is derived from the archive filename by stripping
 known extensions (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`,
@@ -1222,6 +1223,10 @@ exits with an error — reset is supported for OCI image installs only
 (plain rootfs tarballs cannot be re-pulled). The recorded image must be a
 registry image: a local file path or URL found there is refused.
 
+Do not reset a container installed from an image archive, unless the same
+image is also in a registry. `reset` does not use the archive, so the
+container would be removed and could not be downloaded again.
+
 | Option | Description |
 |---|---|
 | `-q`, `--quiet` | Suppress non-error output. |
@@ -1235,8 +1240,10 @@ proot-distro backup [OPTIONS] CONTAINER
 Aliases: bak, bkp
 ```
 
-Create a TAR archive of the container. The archive contains
-`<name>/manifest.json` (when present) and `<name>/rootfs/`.
+Create a TAR archive of the container. By default it is a backup to be
+restored with `proot-distro restore`. `backup` can also turn a container
+into an image for Docker, or into a plain archive of its files (see
+[Archive types](#archive-types)).
 
 **Options:**
 
@@ -1244,6 +1251,8 @@ Create a TAR archive of the container. The archive contains
 |---|---|
 | `-o`, `--output FILE` | Write to FILE instead of stdout. Refuses to overwrite an existing file. |
 | `-c`, `--compress TYPE` | Force compression: `gzip`, `bzip2`, `xz`, `zstd` (needs Python 3.14+), or `none`. Overrides extension-based detection. |
+| `--type TYPE` | What to write: `normal` (default), `oci` or `raw`. |
+| `-t`, `--tag NAME[:TAG]` | Name of the image. Only with `--type oci`. |
 | `-v`, `--verbose` | Log each archived file. |
 | `-q`, `--quiet` | Show only warnings and errors. Mutually exclusive with `--verbose`. |
 
@@ -1315,6 +1324,63 @@ proot-distro backup ubuntu --output ubuntu.tar.xz --quiet \
     || echo "The backup failed or has warnings"
 ```
 
+#### Archive types
+
+| Type | What it is | Use it with |
+|---|---|---|
+| `normal` | A backup: `<name>/manifest.json` (when present) and `<name>/rootfs/`. | `proot-distro restore` |
+| `oci` | An OCI image. | `docker load`, `proot-distro install` and other container tools |
+| `raw` | Only the files of the container, as `docker export` writes them. | `docker import`, `tar` |
+
+```sh
+# Turn a container into a Docker image and run it
+proot-distro backup ubuntu --type oci --tag my-ubuntu:1.0 | docker load
+docker run -it my-ubuntu:1.0 /bin/bash
+
+# Save the image to a file and install it on another device
+proot-distro backup ubuntu --type oci --output my-ubuntu.tar.xz
+proot-distro install ./my-ubuntu.tar.xz --name my-ubuntu
+
+# Archive only the files
+proot-distro backup ubuntu --type raw --output ubuntu-rootfs.tar.gz
+```
+
+**Image name.** Without `--tag` the image is called
+`localhost/<container>:latest`. The name is written in lowercase, as image
+names have to be.
+
+**Image content.** The image keeps the settings of the one the container
+was installed from: environment variables, entrypoint, default command,
+user and working directory. All files are in one layer, so the image does
+not share layers with the original.
+
+**What is left out.** Archives of type `oci` and `raw` do not hold what
+PRoot-Distro added to the container for your device:
+
+- The values of `--env` options from your last session.
+- The entries for your Android user and groups in `/etc/passwd`,
+  `/etc/group` and similar files.
+
+Everything else is included. Before you share an archive, remove your own
+secrets from the container: SSH keys, shell history, passwords in
+configuration files.
+
+**Good to know:**
+
+- To install the archive with PRoot-Distro again, choose `oci`. A container
+  installed from a `raw` archive has no `run`. For containers with an
+  unusual directory layout, such as `termux/termux-docker`, only `oci`
+  works.
+- Do not use `reset` on a container installed from such an archive. To
+  start over, remove it and install the archive again.
+- `restore` accepts only the `normal` type.
+- `oci` needs free space for a temporary copy of the compressed container.
+  It is removed automatically.
+- A file whose name starts with `.wh.` cannot be stored in an image. It is
+  left out with a warning.
+- A hard link whose content is missing is left out of `oci` and `raw` with
+  a warning.
+
 ---
 
 ### `restore` — Restore a container from a backup
@@ -1341,6 +1407,9 @@ reported as such rather than as a corrupt archive.
 
 **Archive format requirements:**
 
+- Only the default type of `backup` can be restored. Install an archive
+  made with `--type oci` or `--type raw` using
+  [`proot-distro install`](#from-a-local-archive).
 - Files must be stored under a subdirectory named after the container
   (`<name>/manifest.json`, `<name>/rootfs/...`). Bare-root archives
   (e.g. `tar` of a rootfs without any leading directory) are rejected.

@@ -19,9 +19,23 @@
 #
 
 # Architecture: Creates a TAR archive of an installed proot container.
-# Archive structure is <name>/manifest.json + <name>/rootfs/... so that
-# restore can faithfully reconstruct the container directory. Compression
-# is determined by file extension or by --compress flag. Progress is
+# There are three types of archive:
+#
+#   - normal: <name>/manifest.json + <name>/rootfs/..., so that restore
+#     can faithfully reconstruct the container directory.
+#   - raw: the content of the rootfs at the root of the archive, as
+#     `docker export` writes it.
+#   - oci: an OCI image whose one layer is that same rootfs.
+#
+# All three walk and pack the container with the code below. What the last
+# two leave out, and what the image says about itself, is decided by
+# backup_image.py. The layer of an image is packed into a temporary file
+# first (helpers/layer_spool.py), because the archive names it by digest
+# before it holds it.
+#
+# Compression is determined by file extension or by --compress flag, and
+# is always that of the archive. The layer inside an image is gzipped when
+# the archive is not compressed and a plain tar when it is. Progress is
 # written to stderr so it doesn't corrupt piped archive data on stdout.
 #
 # The container directory is opened once -- through paths.open_container_pair(),
@@ -68,6 +82,7 @@
 import contextlib
 import dataclasses
 import errno
+import io
 import os
 import stat
 import tarfile
@@ -77,6 +92,9 @@ from proot_distro.atomic import atomic_replace
 from proot_distro.compress import (
     ZSTD_AVAILABLE, open_tar_writer, unavailable_msg, unsupported_msg,
 )
+from proot_distro.guestfile import MAX_ID_FILE_BYTES
+from proot_distro.helpers.layer_spool import LayerSpool
+from proot_distro.helpers.oci_writer import write_image_layout
 from proot_distro.helpers.tar_pack import add_file_member
 from proot_distro.l2s import (
     is_l2s_target, open_l2s_backing, resolve_l2s_target,
@@ -90,6 +108,7 @@ from proot_distro.operation_errors import (
     OperationFailure,
     UnsupportedFailure,
 )
+from proot_distro.operations import backup_image
 from proot_distro.operations.context import OperationContext
 from proot_distro.operations.locks import operation_lock
 from proot_distro.operations.models import ArchiveBackup
@@ -102,6 +121,7 @@ from proot_distro.paths import (
     container_is_installed, container_manifest, container_rootfs,
     open_container_pair,
 )
+from proot_distro.statedir import read_state_file
 
 
 # Maps file-extension suffixes to tarfile compression identifiers.
@@ -131,6 +151,9 @@ _COMPRESSION_ARG_MAP = {
     'none':  '',
 }
 
+# The types of archive (see the top of this module).
+BACKUP_TYPES = ("normal", "oci", "raw")
+
 # Longest archive path, in bytes, that goes out whole in a warning: Linux's
 # own PATH_MAX. The walk reaches entries far below that (each is opened off
 # its parent's descriptor), and how deep they sit is the guest's choice. An
@@ -147,14 +170,18 @@ class _WarningLog:
     message.msg() drops everything then. Progress can be, but a warning is
     the only word of a file that is not in the archive, so it is kept and
     given with the next one, or by flush() at the end.
+
+    An event about nothing in particular is about the container.
     """
 
-    def __init__(self, emit) -> None:
+    def __init__(self, emit, container_name) -> None:
         self._emit = emit
+        self._container_name = container_name
         self._held = []
         self.count = 0
 
     def __call__(self, kind, message, phase, resource) -> None:
+        resource = resource or self._container_name
         if kind != "warning":
             self._emit(kind, message, phase, resource)
             return
@@ -292,8 +319,35 @@ def _walk_tree(parent_fd, name, arcname, path, visit, skip=(),
         raise
 
 
+class _Progress:
+    """The progress bar of one pass over *total* bytes."""
+
+    def __init__(self, total: int, container_name: str) -> None:
+        self._total = total
+        self._container_name = container_name
+        self._done = 0
+        self._shown = 0
+
+    def draw(self) -> None:
+        draw_bytes_bar(
+            self._done, self._total, phase="archive",
+            resource=self._container_name,
+        )
+        self._shown = self._done
+
+    def add(self, count: int) -> None:
+        """Count *count* more bytes, redrawing at most once per 256 KiB.
+
+        It is called for every piece read, and a write to stderr for each
+        would be excessive.
+        """
+        self._done += count
+        if self._done - self._shown >= REDRAW_THRESHOLD_BYTES:
+            self.draw()
+
+
 def _each_entry(container_fd, container_name, rootfs_dir, manifest_path,
-                visit, missed=_ignore_missed):
+                visit, missed=_ignore_missed, *, portable=False):
     """Call *visit* for manifest.json, then for every entry of the rootfs.
 
     Both live directly under the container directory, and *container_fd*
@@ -307,9 +361,22 @@ def _each_entry(container_fd, container_name, rootfs_dir, manifest_path,
     directory of its choosing.
 
     *missed* is _walk_tree()'s, and hears of a manifest left out as well.
+
+    A *portable* archive (raw, oci) holds what is in the rootfs and no
+    more: no manifest.json, no member for the rootfs directory itself, and
+    names relative to it. *visit* is not called for what such an archive
+    leaves out (backup_image.is_left_out).
     """
     manifest_name = os.path.basename(manifest_path)
     rootfs_name = os.path.basename(rootfs_dir)
+    if portable:
+        def visit_kept(dir_fd, name, arcname, path, st) -> None:
+            if arcname and not backup_image.is_left_out(arcname, st):
+                visit(dir_fd, name, arcname, path, st)
+
+        _walk_tree(container_fd, rootfs_name, "", rootfs_dir, visit_kept,
+                   skip=(".l2s",), missed=missed)
+        return
     # manifest.json is optional (legacy containers have none) and is
     # only ever a plain file; anything else under that name is left out
     # rather than followed.
@@ -334,15 +401,16 @@ def _warn_entry(context, arcname: str, problem: str) -> None:
 
     The arcname carries names the guest chose, so it is quoted: an ESC in
     one repaints the terminal. A path longer than _PATH_SHOWN_MAX is cut in
-    its middle, and the event is then about the container.
+    its middle, and the event is then about the container. So is one about
+    the rootfs itself in a portable archive, where it has no name.
     """
-    where = quote_path(arcname)
-    resource = arcname
+    where = quote_path(arcname) or "/"
+    resource = arcname or None
     if len(where) > _PATH_SHOWN_MAX:
         quarter = _PATH_SHOWN_MAX // 4
         where = f"{where[:quarter]}...{where[-quarter:]}"
     if len(os.fsencode(arcname)) > _PATH_SHOWN_MAX:
-        resource = arcname.split(os.sep, 1)[0]
+        resource = None
     context.warning(
         f"'{where}' {problem}", phase="archive", resource=resource,
     )
@@ -364,7 +432,8 @@ def _warn_missed(context, arcname: str, exc: OSError,
                 f"{reason}; {what} missing from the archive.")
 
 
-def _warn_inexact(context, arcname: str, info, short, before, fd) -> None:
+def _warn_inexact(context, arcname: str, info, short, before, fd,
+                  size=None) -> None:
     """Say how *arcname*'s copy in the archive differs from the file, if so.
 
     Called once the member *info* is written. The archive is intact in
@@ -383,7 +452,11 @@ def _warn_inexact(context, arcname: str, info, short, before, fd) -> None:
     Two writes within one tick of the kernel's clock leave the same time
     behind, so an overwrite in place that close to the open can be missed.
     Growing cannot.
+
+    *size* is how much of the file was read, when the member does not hold
+    all of it.
     """
+    size = info.size if size is None else size
     if short is not None:
         if short.error is not None:
             reason = (
@@ -401,12 +474,12 @@ def _warn_inexact(context, arcname: str, info, short, before, fd) -> None:
         after = os.fstat(fd)
     except OSError:
         return
-    if after.st_size > info.size:
+    if after.st_size > size:
         _warn_entry(context, arcname,
-                    f"was being written to: it grew from {info.size} to "
+                    f"was being written to: it grew from {size} to "
                     f"{after.st_size} byte(s) while it was being archived. "
-                    f"Its copy is truncated to the first {info.size}.")
-    elif (after.st_size != info.size
+                    f"Its copy is truncated to the first {size}.")
+    elif (after.st_size != size
             or after.st_mtime_ns != before.st_mtime_ns):
         _warn_entry(context, arcname,
                     "was being written to while it was being archived; its "
@@ -421,10 +494,56 @@ def _strip_owner(info: tarfile.TarInfo) -> None:
     info.gname = ''
 
 
+def _add_content(tf, info, fd, before, on_read, context,
+                 portable) -> bool:
+    """Write the member *info* with the content of the open file *fd*.
+
+    *before* is the fstat taken when it was opened. Returns whether a
+    member was written: only a file read whole first can fail to be.
+
+    That is one of the few whose content a *portable* archive changes
+    (backup_image.content_filter): the header states the size, so what is
+    taken out has to be known before it is written. Such a file is always
+    a member of its own. As a hard link it would stand for the unchanged
+    content of the file it links to.
+    """
+    arcname = info.name
+    strip = backup_image.content_filter(arcname) if portable else None
+    if strip is not None:
+        try:
+            data = read_state_file(fd, limit=MAX_ID_FILE_BYTES)
+        except OSError as exc:
+            if exc.errno != errno.EFBIG:
+                # tarfile already took this name for the one later hard
+                # links to the file point at.
+                tf.inodes.pop((before.st_ino, before.st_dev), None)
+                _warn_missed(context, arcname, exc)
+                return False
+            _warn_entry(context, arcname,
+                        "is too large to look for entries made for this "
+                        "device in; it is archived as it is.")
+            os.lseek(fd, 0, os.SEEK_SET)
+        else:
+            kept = strip(data)
+            info.type = tarfile.REGTYPE
+            info.linkname = ""
+            info.size = len(kept)
+            tf.addfile(info, io.BytesIO(kept))
+            if on_read is not None:
+                on_read(len(data))
+            _warn_inexact(context, arcname, info, None, before, fd,
+                          size=len(data))
+            return True
+    with open(fd, 'rb', closefd=False) as fh:
+        short = add_file_member(tf, info, fh, on_read)
+    _warn_inexact(context, arcname, info, short, before, fd)
+    return True
+
+
 def _add_path(
     tf: tarfile.TarFile, dir_fd: int, name: str, arcname: str,
     path: str, st, rootfs: str, rootfs_fd: int, on_read=None,
-    context=None,
+    context=None, *, portable=False,
 ) -> bool:
     """Add *name* under dir_fd to *tf* as *arcname*, stripping ownership.
 
@@ -469,6 +588,11 @@ def _add_path(
     Every member after it was then read as part of that data: lost
     without an error, or parsed out of a later file's guest-written
     bytes.
+
+    With *portable* the entry goes into a raw or oci archive: the id files
+    are packed without this device's entries (see _add_content), and a
+    hard link whose content is gone is left out. All there is to store of
+    one is a symlink holding a path of this host.
     """
     context = context if context is not None else OperationContext()
     m = st.st_mode
@@ -515,18 +639,22 @@ def _add_path(
                     info.mode = stat.S_IMODE(cst.st_mode)
                     info.mtime = int(cst.st_mtime)
                     _strip_owner(info)
-                    with open(cfd, 'rb', closefd=False) as fh:
-                        short = add_file_member(tf, info, fh, on_read)
-                    _warn_inexact(context, arcname, info, short, cst, cfd)
+                    return _add_content(
+                        tf, info, cfd, cst, on_read, context, portable
+                    )
                 finally:
                     os.close(cfd)
-                return True
         elif is_l2s_target(target):
             # A stand-in leading out of the rootfs. What it leads to is
             # not this container's to pack, so only the symlink is.
             lost = "is outside the container"
         else:
             lost = None
+        if lost is not None and portable:
+            _warn_entry(context, arcname,
+                        f"is a hard link whose content {lost}; it is "
+                        f"missing from the archive.")
+            return False
         if lost is not None:
             # The store these links lead into is left out of the archive,
             # so the symlink restores as a dangling one.
@@ -577,11 +705,11 @@ def _add_path(
                 _warn_missed(context, arcname, exc)
                 return False
             _strip_owner(info)
-            short = add_file_member(tf, info, fh, on_read)
-        _warn_inexact(context, arcname, info, short, before, fd)
+        return _add_content(
+            tf, info, fd, before, on_read, context, portable
+        )
     finally:
         os.close(fd)
-    return True
 
 
 def _relax_permissions(
@@ -640,7 +768,7 @@ def _relax_permissions(
 
 
 def _fix_permissions(
-    container_fd: int, rootfs_dir: str, context=None,
+    container_fd: int, rootfs_dir: str, context=None, *, portable=False,
 ) -> None:
     """Ensure all dirs and files in *rootfs_dir* are readable by owner.
 
@@ -660,10 +788,8 @@ def _fix_permissions(
     # and one of the archiving pass name the same file the same way.
     rootfs_name = os.path.basename(rootfs_dir)
     container_name = os.path.basename(os.path.dirname(rootfs_dir))
-    _walk_tree(
-        container_fd, rootfs_name,
-        os.path.join(container_name, rootfs_name), rootfs_dir, relax,
-    )
+    arcname = "" if portable else os.path.join(container_name, rootfs_name)
+    _walk_tree(container_fd, rootfs_name, arcname, rootfs_dir, relax)
 
 
 def backup_container(
@@ -671,17 +797,22 @@ def backup_container(
     *,
     output_path=None,
     output_file=None,
+    archive_type="normal",
     compression=None,
+    tag=None,
     context=None,
 ) -> ArchiveBackup:
     """Archive an installed container to a path or binary stream.
+
+    *archive_type* is one of BACKUP_TYPES. *tag* names the image of an
+    "oci" archive, which is called localhost/<name>:latest without one.
 
     A file that cannot be read, or that is written to while it is being
     read, is warned about and does not stop the backup. The result says how
     many warnings there were.
     """
     context = context if context is not None else OperationContext()
-    log = _WarningLog(context.emit)
+    log = _WarningLog(context.emit, container_name)
     context = dataclasses.replace(context, emit=log)
     if not isinstance(container_name, str) or not is_valid_name(container_name):
         raise OperationFailure(
@@ -690,6 +821,17 @@ def backup_container(
     if compression not in (None, *_COMPRESSION_ARG_MAP):
         raise UnsupportedFailure(
             "compression must be gzip, bzip2, xz, zstd, none, or None"
+        )
+    if archive_type not in BACKUP_TYPES:
+        raise UnsupportedFailure(
+            "archive type must be normal, oci, or raw"
+        )
+    image_ref = None
+    if archive_type == "oci":
+        image_ref = backup_image.image_name(container_name, tag)
+    elif tag is not None:
+        raise OperationFailure(
+            "a tag can only be given to an archive of type 'oci'."
         )
     rootfs_dir = container_rootfs(container_name)
     manifest_path = container_manifest(container_name)
@@ -767,6 +909,7 @@ def backup_container(
                             rootfs_dir, manifest_path, output_path,
                             compression_mode, context, output_fd,
                             stream_output=False,
+                            archive_type=archive_type, image_ref=image_ref,
                         )
                         # Off the descriptor: the name, once renamed, is
                         # anyone's to replace before a stat of it.
@@ -780,6 +923,7 @@ def backup_container(
                     container_fd, rootfs_fd, container_name, rootfs_dir,
                     manifest_path, None, compression_mode, context,
                     output_file, stream_output=True,
+                    archive_type=archive_type, image_ref=image_ref,
                 )
                 size_bytes = None
         finally:
@@ -844,15 +988,30 @@ def _open_sink(output, stream_output):
     return open(output, "wb", closefd=False)
 
 
+def _open_archive(sink, compression, stream_output):
+    """Return the context manager producing the TarFile to write."""
+    if compression == 'zst':
+        # Not tarfile's own zstd mode: `w|zst` refuses a compression
+        # level, so a piped backup would be stuck at libzstd's
+        # default while `-o file.tar.zst` could pick one. See
+        # proot_distro.compress.
+        return open_tar_writer(None, sink)
+    mode = f"w|{compression}" if stream_output else f"w:{compression}"
+    return tarfile.open(fileobj=sink, mode=mode)
+
+
 def _run_backup(
     container_fd, rootfs_fd, container_name, rootfs_dir, manifest_path,
     output_path, compression, context, output, *, stream_output,
+    archive_type="normal", image_ref=None,
 ):
     """Write the archive of the container to *output*.
 
     *output* is a binary stream when *stream_output* is true, and the
     descriptor of the file being written otherwise (see _open_sink).
+    *image_ref* names the image of an "oci" archive.
     """
+    portable = archive_type != "normal"
     context.info(
         f"Backing up '{container_name}'...",
         phase="archive", resource=container_name,
@@ -873,7 +1032,19 @@ def _run_backup(
         "Fixing file permissions in rootfs...",
         phase="archive", resource=container_name,
     )
-    _fix_permissions(container_fd, rootfs_dir, context)
+    if portable:
+        _fix_permissions(container_fd, rootfs_dir, context, portable=True)
+    else:
+        _fix_permissions(container_fd, rootfs_dir, context)
+
+    settings = None
+    if archive_type == "oci":
+        settings = backup_image.read_settings(
+            container_fd, rootfs_dir, rootfs_fd,
+            lambda text: context.warning(
+                text, phase="archive", resource=container_name,
+            ),
+        )
 
     # Pre-compute total size of payload bytes to drive the progress bar.
     # Regular files contribute their own size; l2s symlinks contribute
@@ -906,73 +1077,60 @@ def _run_backup(
         total_size += cst.st_size
 
     _each_entry(container_fd, container_name, rootfs_dir, manifest_path,
-                _measure)
-
-    done_size = 0
+                _measure, portable=portable)
 
     context.info(
         "Archiving the container...",
         phase="archive", resource=container_name,
     )
 
-    # Redraw threshold: update the bar at most once per 256 KiB read so
-    # the on_read callback doesn't cause excessive stderr writes.
-    _last_shown = 0
+    def _pack(tf) -> None:
+        """Add the container to *tf*: the archive, or an image's layer."""
+        progress = _Progress(total_size, container_name)
 
-    def _draw_bar() -> None:
-        nonlocal _last_shown
-        draw_bytes_bar(
-            done_size, total_size, phase="archive",
-            resource=container_name,
-        )
-        _last_shown = done_size
+        def _archive(dir_fd, name, arc, path, st) -> None:
+            if image_ref is not None and "/.wh." in f"/{arc}":
+                # What is below a directory named that way goes with it.
+                if backup_image.is_whiteout(name):
+                    _warn_entry(context, arc,
+                                "has a name that deletes files in an "
+                                "image instead of adding one; it is "
+                                "missing from the archive.")
+                return
+            if not _add_path(tf, dir_fd, name, arc, path, st, rootfs_dir,
+                             rootfs_fd, on_read=progress.add,
+                             context=context, portable=portable):
+                return
+            if context.verbose:
+                # The arcname carries the rootfs entry's own name, which
+                # the guest chose; an ESC in one repaints the terminal.
+                context.info(
+                    f"Adding: '{quote_path(arc)}'",
+                    phase="archive", resource=container_name,
+                )
+            progress.draw()
 
-    def _on_read(n: int) -> None:
-        nonlocal done_size
-        done_size += n
-        if done_size - _last_shown >= REDRAW_THRESHOLD_BYTES:
-            _draw_bar()
+        def _missed(arc, exc, contents) -> None:
+            _warn_missed(context, arc, exc, contents)
 
-    def _on_entry(arc: str) -> None:
-        if context.verbose:
-            # The arcname carries the rootfs entry's own name, which the
-            # guest chose; an ESC in one repaints the terminal.
-            context.info(
-                f"Adding: '{quote_path(arc)}'",
-                phase="archive", resource=container_name,
-            )
-        _draw_bar()
-
-    def _open_archive(sink):
-        """Return the context manager producing the TarFile to write."""
-        if compression == 'zst':
-            # Not tarfile's own zstd mode: `w|zst` refuses a compression
-            # level, so a piped backup would be stuck at libzstd's
-            # default while `-o file.tar.zst` could pick one. See
-            # proot_distro.compress.
-            return open_tar_writer(
-                None, sink,
-            )
-        tar_mode = (
-            f"w|{compression}" if stream_output else f"w:{compression}"
-        )
-        return tarfile.open(
-            fileobj=sink, mode=tar_mode,
-        )
+        _each_entry(container_fd, container_name, rootfs_dir,
+                    manifest_path, _archive, _missed, portable=portable)
 
     try:
-        with _open_sink(output, stream_output) as sink, \
-                _open_archive(sink) as tf:
-            def _archive(dir_fd, name, arc, path, st) -> None:
-                if _add_path(tf, dir_fd, name, arc, path, st, rootfs_dir,
-                             rootfs_fd, on_read=_on_read, context=context):
-                    _on_entry(arc)
-
-            def _missed(arc, exc, contents) -> None:
-                _warn_missed(context, arc, exc, contents)
-
-            _each_entry(container_fd, container_name, rootfs_dir,
-                        manifest_path, _archive, _missed)
+        if image_ref is None:
+            with _open_sink(output, stream_output) as sink, \
+                    _open_archive(sink, compression, stream_output) as tf:
+                _pack(tf)
+        else:
+            # Gzip data does not compress twice: in a compressed archive
+            # the layer is a plain tar (see layer_spool).
+            with LayerSpool(gzipped=not compression) as spool:
+                with spool.pack() as tf:
+                    _pack(tf)
+                clear_bar()
+                _write_image(spool, settings, image_ref, output,
+                             compression, stream_output, container_name,
+                             context)
 
         clear_bar()
 
@@ -986,4 +1144,24 @@ def _run_backup(
         raise _archive_failure(exc, container_name, context) from exc
 
 
-__all__ = ("backup_container",)
+def _write_image(spool, settings, image_ref, output, compression,
+                 stream_output, container_name, context) -> None:
+    """Write the image archive around the layer packed into *spool*."""
+    context.info(
+        f"Writing the image '{image_ref}'...",
+        phase="archive", resource=container_name,
+    )
+    layer = spool.descriptor()
+    manifest, config = settings.documents(layer)
+    progress = _Progress(layer["size"], container_name)
+    with _open_sink(output, stream_output) as sink, \
+            _open_archive(sink, compression, stream_output) as tf:
+        write_image_layout(
+            tf, manifest, config, image_ref,
+            lambda archive, _layer, arcname: spool.add_to(
+                archive, arcname, on_read=progress.add
+            ),
+        )
+
+
+__all__ = ("BACKUP_TYPES", "backup_container")

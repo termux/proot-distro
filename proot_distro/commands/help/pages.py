@@ -256,6 +256,9 @@ HELP_PAGES = {
             "Compression is determined by the output file extension or "
             "by the --compress option. Output to stdout is "
             "uncompressed by default."
+            "\n\n"
+            "The default archive is for 'restore'. With --type it can "
+            "also be an image for Docker or a plain rootfs archive."
         ),
         "options": [
             ("-h, --help", "Show this help."),
@@ -263,6 +266,13 @@ HELP_PAGES = {
              "Force a specific compression algorithm, overriding the "
              "file extension. Supported values: gzip, bzip2, xz, "
              "zstd (needs Python 3.14+), none."),
+            ("--type [TYPE]",
+             "What to write: normal (default, a backup for 'restore'), "
+             "oci (an image for 'docker load' or 'install') or raw "
+             "(only the files of the container)."),
+            ("-t, --tag [NAME[:TAG]]",
+             "Name of the image. Only with --type oci. Default: "
+             "localhost/CONTAINER:latest."),
             ("-o, --output [FILE]",
              "Write the archive to FILE instead of stdout. When "
              "--compress is not given, compression is inferred from "
@@ -275,6 +285,7 @@ HELP_PAGES = {
         ],
         "examples": [
             f"{PROGRAM_NAME} backup ubuntu --output ~/ubuntu.tar.xz",
+            f"{PROGRAM_NAME} backup ubuntu --type oci | docker load",
         ],
         "footer": [
             {
@@ -288,6 +299,13 @@ HELP_PAGES = {
                     "Exit status is 1 when the backup failed, and also "
                     "when it finished with warnings. In the second "
                     "case the archive is still written."
+                    "\n\n"
+                    "Archives of type oci and raw are installed with "
+                    "'install', not 'restore'. They leave out what was "
+                    "added to the container for this device: the values "
+                    "of --env options and the names of your user and "
+                    "groups. Type oci needs free space for a temporary "
+                    "copy of the compressed container."
                 ),
             },
         ],

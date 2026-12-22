@@ -33,11 +33,13 @@
 #
 # It also holds the read side that callers packing or inspecting a rootfs
 # (backup, the build engine, guestfile) need: resolve_l2s_target()
-# recognises a stand-in and confines its target to the rootfs, and
-# open_l2s_backing() opens what it names without trusting the path.
+# recognises a stand-in and confines its target to the rootfs,
+# open_l2s_backing() opens what it names without trusting the path, and
+# is_l2s_store_name() recognises the files a stand-in leads to.
 
 import errno
 import os
+import re
 import signal
 import stat
 
@@ -53,6 +55,12 @@ from proot_distro.message import log_info, log_error
 # recognised.
 _L2S_NAME_PREFIXES = (".proot.l2s.", ".l2s.")
 
+# The whole name of an intermediate (<PREFIX><name><4-digit count>) or of
+# the file it leads to, which adds a '.' and four more digits.
+_L2S_STORE_NAME = re.compile(
+    r"\.(?:proot\.)?l2s\..*[0-9]{4}(?:\.[0-9]{4})?", re.DOTALL
+)
+
 
 def is_l2s_target(target: str) -> bool:
     """True when the symlink target *target* names an l2s intermediate.
@@ -63,6 +71,17 @@ def is_l2s_target(target: str) -> bool:
     tells the two apart.
     """
     return os.path.basename(target).startswith(_L2S_NAME_PREFIXES)
+
+
+def is_l2s_store_name(name: str) -> bool:
+    """True when *name* is one proot gives the files behind a hard link.
+
+    They are normally all in <rootfs>/.l2s/, but a proot run without
+    PROOT_L2S_DIR leaves them next to the original. Their content is
+    reached through the names the guest gave it, so an archive that
+    resolves those does not need these.
+    """
+    return _L2S_STORE_NAME.fullmatch(name) is not None
 
 
 def resolve_l2s_target(symlink_full: str, target: str, rootfs: str):

@@ -35,12 +35,15 @@
 # Both hashes plus the gzipped byte count fall out of the same pass,
 # which avoids the previous three-pass (write tmp -> hash uncompressed
 # -> gzip-stream -> hash compressed) dance and halves disk traffic.
+# layer_stream() is that pipeline; `backup --type oci` packs a whole
+# rootfs through it too.
 #
 # File content goes in through helpers/tar_pack.add_file_member(), so a
 # file that comes up short cannot misalign the stream. Here a short file
 # fails the layer (_require_whole) instead of being packed with zeros,
 # because the layer is cached and may be pushed.
 
+import contextlib
 import errno
 import gzip
 import hashlib
@@ -421,6 +424,69 @@ def _make_progress_callback(total_size):
     return _show, clear_bar
 
 
+class LayerDigests:
+    """What layer_stream() learnt about the layer, once it is complete.
+
+    *digest* and *size* describe the gzipped bytes, *diff_id* and
+    *tar_size* the tar inside them.
+    """
+
+    digest = ""
+    size = 0
+    diff_id = ""
+    tar_size = 0
+
+
+@contextlib.contextmanager
+def layer_stream(out_fh, *, on_progress=None, level=9):
+    """Yield (TarFile, LayerDigests) for a gzipped layer sent to *out_fh*.
+
+    What is added to the TarFile goes through the hash+gzip+hash pipeline
+    described at the top of this module. The LayerDigests are filled in
+    when the block ends without an error. *out_fh* is flushed then, and
+    left open: it is the caller's.
+    """
+    digest_h = hashlib.sha256()
+    diff_id_h = hashlib.sha256()
+    result = LayerDigests()
+    gz = None
+    tf = None
+    try:
+        digest_tee = _ProgressHashTee(out_fh, digest_h)
+        gz = gzip.GzipFile(
+            fileobj=digest_tee, mode="wb", mtime=0, compresslevel=level,
+        )
+        diff_id_tee = _ProgressHashTee(
+            gz, diff_id_h, on_progress=on_progress,
+        )
+        tf = tarfile.open(fileobj=diff_id_tee, mode="w|")
+        yield tf, result
+        tf.close()
+        tf = None
+        gz.close()
+        gz = None
+        out_fh.flush()
+    except BaseException:
+        # Closed here, while out_fh is still open: closing them flushes
+        # into it. This used to run after atomic_write() had closed
+        # out_fh, so gz.close() raised "write to closed file". That
+        # ValueError replaced the error that stopped the pack (an
+        # unreadable file, a full disk, a Ctrl-C), and the build reported
+        # it as a traceback. What they flush goes to a temporary the
+        # caller then discards.
+        for handle in (tf, gz):
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+        raise
+    result.digest = "sha256:" + digest_h.hexdigest()
+    result.size = digest_tee.count
+    result.diff_id = "sha256:" + diff_id_h.hexdigest()
+    result.tar_size = diff_id_tee.count
+
+
 def _pack_stream(out_path, total_uncompressed, populate):
     """Run `populate(tf)` against a tarfile.TarFile that streams its
     output through a hash+gzip+hash pipeline into `out_path`.
@@ -442,52 +508,14 @@ def _pack_stream(out_path, total_uncompressed, populate):
     directory with O_NOFOLLOW, creates the temporary O_EXCL off the
     descriptor it validated, and never names it again.
     """
-    digest_h = hashlib.sha256()
-    diff_id_h = hashlib.sha256()
     show, clear = _make_progress_callback(total_uncompressed)
-
-    gz = None
-    tf = None
-    digest_tee = None
     try:
         with atomic_write(out_path, "wb") as out_fh:
-            try:
-                digest_tee = _ProgressHashTee(out_fh, digest_h)
-                gz = gzip.GzipFile(fileobj=digest_tee, mode="wb", mtime=0)
-                diff_id_tee = _ProgressHashTee(
-                    gz, diff_id_h, on_progress=show,
-                )
-                tf = tarfile.open(fileobj=diff_id_tee, mode="w|")
+            with layer_stream(out_fh, on_progress=show) as (tf, layer):
                 populate(tf)
-                tf.close()
-                tf = None
-                gz.close()
-                gz = None
-                out_fh.flush()
-            except BaseException:
-                # Closed here, while out_fh is still open: closing them
-                # flushes into it. This used to run after atomic_write()
-                # had closed out_fh, so gz.close() raised "write to
-                # closed file". That ValueError replaced the error that
-                # stopped the pack (an unreadable file, a full disk, a
-                # Ctrl-C), and the build reported it as a traceback. What
-                # they flush goes to the temporary atomic_write() then
-                # discards.
-                for handle in (tf, gz):
-                    if handle is not None:
-                        try:
-                            handle.close()
-                        except OSError:
-                            pass
-                raise
     finally:
         clear()
-
-    return (
-        "sha256:" + digest_h.hexdigest(),
-        digest_tee.count,
-        "sha256:" + diff_id_h.hexdigest(),
-    )
+    return layer.digest, layer.size, layer.diff_id
 
 
 # ---------------------------------------------------------------------------

@@ -2123,7 +2123,9 @@ class ProotDistro:
         name: str,
         output: _PathOrBinaryStream,
         *,
+        archive_type: str = "normal",
         compression: Optional[str] = None,
+        tag: Optional[str] = None,
         cancel_event: Optional[CancellationToken] = None,
     ) -> BackupResult:
         """Write a container backup to a host path or binary stream.
@@ -2136,8 +2138,13 @@ class ProotDistro:
             output: New host path (compression is chosen from its suffix) or
                 a writable binary stream (no compression unless
                 ``compression`` is given). The API never closes the stream.
+            archive_type: ``"normal"`` for an archive ``restore`` takes,
+                ``"oci"`` for an image ``install`` and ``docker load``
+                take, or ``"raw"`` for a plain archive of the rootfs.
             compression: ``None``, ``"none"``, ``"gzip"``, ``"bzip2"``,
                 ``"xz"`` or ``"zstd"``.
+            tag: Name of the image, only for ``"oci"``. Without one it is
+                ``localhost/<container name in lowercase>:latest``.
             cancel_event: Optional cancellation token.
 
         Raises:
@@ -2160,10 +2167,33 @@ class ProotDistro:
                 "compression must be gzip, bzip2, xz, zstd, none, or None.",
                 operation="backup",
             )
+        if archive_type not in ("normal", "oci", "raw"):
+            raise InvalidArgumentError(
+                "archive_type must be normal, oci, or raw.",
+                operation="backup",
+            )
+        if tag is not None:
+            if archive_type != "oci":
+                raise InvalidArgumentError(
+                    "tag can only be given with archive_type 'oci'.",
+                    operation="backup",
+                )
+            if not isinstance(tag, str):
+                raise InvalidArgumentError(
+                    "tag must be a string or None.", operation="backup"
+                )
+            try:
+                parse_tag_reference(tag)
+            except InvalidReference as exc:
+                raise InvalidArgumentError(
+                    f"invalid image tag '{tag}': {exc}", operation="backup"
+                ) from None
         result = self._context.worker("backup", {
             "name": name,
             "output": output_path,
+            "archive_type": archive_type,
             "compression": compression,
+            "tag": tag,
         }, output_streams=(
             {"backup_output": output_stream} if output_stream is not None
             else None

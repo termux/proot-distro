@@ -171,7 +171,8 @@ signalling, and descriptor-pinned login/run preparation are migrated.
 | `operations/inventory.py` | Shared immutable container, cached-image, and live-session inventories. |
 | `operations/copy.py` | Descriptor-pinned copy and move services, including secure cross-device fallback. |
 | `operations/sync.py` | Descriptor-pinned mirroring, metadata comparison, progress, and optional pruning. |
-| `operations/backup.py` | Descriptor-safe container archive creation with atomic path publication and stream output. An entry that cannot be read, or that is written to while it is read, is warned about and the archive finished without it or with an inexact copy; `ArchiveBackup.warnings` counts the warnings. |
+| `operations/backup.py` | Descriptor-safe container archive creation with atomic path publication and stream output. An entry that cannot be read, or that is written to while it is read, is warned about and the archive finished without it or with an inexact copy; `ArchiveBackup.warnings` counts the warnings. Writes three types: `normal` (what `restore` takes), `raw` (the bare rootfs) and `oci` (an image with one layer). |
+| `operations/backup_image.py` | What `raw` and `oci` archives leave out because it belongs to this device (session `--env` snippet, `aid_*` entries, l2s store files), the image's default name, and its config out of the guest-writable `manifest.json`, setting by setting and shape-checked. |
 | `operations/restore.py`; a failure names its cause (a damaged archive is `IntegrityFailure`; an unreadable archive or an unwritable container is `OperationFailure`), and one that removed the old container carries how to get it back (`attach_recovery`). | Validated single-container archive extraction with deferred destructive commit; the container is built in a staging directory and renamed onto its name only when complete, and an existing one is removed completely first.; a failure names its cause (a damaged archive is `IntegrityFailure`; an unreadable archive or an unwritable container is `OperationFailure`), and one that removed the old container carries how to get it back (`attach_recovery`). |
 | `operations/install.py` | Local archive, URL, and OCI installation with rootfs fixups, built in a staging directory and renamed onto the name only when complete. |
 | `operations/install_local.py` | Secure plain-rootfs and local OCI-layout detection, validation, and extraction. |
@@ -202,7 +203,7 @@ what the command takes (see `locking.py`).
 | `run` | `run.py` | Adapt CLI arguments to shared OCI Entrypoint/Cmd preparation. | shared |
 | `list` (`li`, `ls`) | `list.py` | Installed containers, or `--image` for cached images. | none |
 | `search` (`s`, `se`) | `search.py` | Docker Hub repository search (presentation only). | none |
-| `backup` (`bak`, `bkp`) | `backup.py` | Tar a container, optionally compressed. Exits with status 1 after warnings too. | shared |
+| `backup` (`bak`, `bkp`) | `backup.py` | Tar a container, optionally compressed, or make an image or a plain rootfs archive of it (`--type`). Exits with status 1 after warnings too. | shared |
 | `restore` | `restore.py` | Recreate a container from a backup. | exclusive |
 | `copy` (`cp`) | `copy.py` | Copy/move between host and containers. | shared on source, exclusive on destination |
 | `sync` | `sync.py` | Mirror a tree (size+mtime or CRC32), optional `--delete`. | same as `copy` |
@@ -219,7 +220,7 @@ Session implementation is split by concern:
 | `commands/session.py` | CLI presentation and execution adapter shared by the `login` and `run` handlers. |
 | `session_command.py` | `build_proot_args()`: assembles the Proot argv in a fixed order. |
 | `session_identity.py` | uid/gid/home/shell lookup, read through `guestfile`. |
-| `session_env.py` | Image `Env`, identity variables, `/etc/profile.d` injection. |
+| `session_env.py` | Image `Env`, identity variables, `/etc/profile.d` injection (`PROFILE_SNIPPETS` names the files). |
 | `session_bindings.py` | Android storage and system `--bind` lists. |
 | `session_runtime.py` | Foreground registration/exec and detached-launch protocol; potentially multithreaded callers first exec a fresh helper. |
 | `_detach_worker.py` | Isolated single-threaded helper that performs detached double-fork daemonisation with explicit descriptor transfer and a minimal ambient environment. |
@@ -234,12 +235,13 @@ Session implementation is split by concern:
 | `helpers/docker/` | Pure-Python registry client, with a lazy package index. `refs.py` (Docker's reference grammar, no I/O), `transport.py` (auth and the `PD_DOCKER_AUTH` check, redirects, JSON caps, refusal messages), `pull.py`, `layers.py` (download + apply a layer), `cache.py` (manifest and layer caches, digest checks), `search.py` (Hub only), `media.py` (media types, canonical JSON). |
 | `helpers/dockerfile.py` | Pure Dockerfile parser. No execution and no variable expansion. |
 | `helpers/build_engine/` | Dockerfile interpreter. `engine.py` (`BuildEngine`: FROM, dispatch, history), `stage.py` (per-FROM state and descriptors), `handlers.py` (metadata-only instructions and the dispatch table), `run_step.py` (RUN under proot), `copy_step.py` (COPY/ADD), `users.py`, `dockerignore.py`, `parsing.py`, `constants.py`, `errors.py`. |
-| `helpers/layer_diff.py` | Snapshot the rootfs before and after a RUN, diff, write a gzipped OCI layer with whiteouts. |
+| `helpers/layer_diff.py` | Snapshot the rootfs before and after a RUN, diff, write a gzipped OCI layer with whiteouts. `layer_stream()` is the hash + gzip + hash pipeline, used by `layer_spool.py` too. |
+| `helpers/layer_spool.py` | The layer of a `backup --type oci` image in an unnamed temporary file, until its digest is known and the archive around it can be written. Hashed again on the way into the archive. |
 | `helpers/build_cache.py` | Recipe-hash index so unchanged steps replay a cached layer. |
-| `helpers/oci_writer.py` | Final `build` outputs: manifest cache entry plus atomic path or sequential stream OCI tarballs. |
+| `helpers/oci_writer.py` | Final `build` outputs: manifest cache entry plus atomic path or sequential stream OCI tarballs. `write_image_layout()` writes the archive members for `backup --type oci` as well. |
 | `helpers/tar_extract.py` | The single streaming tar -> rootfs extractor, used for layers and plain tarballs. |
 | `helpers/tar_pack.py` | `add_file_member()`: the one way a file's bytes become a tar member. It always writes the size the header states, pads a file that shrinks or fails mid-read with zeros, and returns the shortfall. `backup` warns about it, a build layer fails. Errors writing the archive propagate. |
-| `helpers/rootfs.py` | Post-extraction fixups: `resolv.conf`, `/etc/hosts`, Android uid/gid entries. |
+| `helpers/rootfs.py` | Post-extraction fixups: `resolv.conf`, `/etc/hosts`, Android uid/gid entries, and taking those entries out again (`strip_android_ids`). |
 | `helpers/download.py` | HTTP opener, redirect policy, retries (honouring `Retry-After`, giving up on a spent quota), `download_file`, `sha256_file`. |
 
 ### Foundation modules
@@ -264,7 +266,7 @@ Roughly bottom-up. Higher entries import lower ones.
 | `locking.py` | `flock(2)` locks: `ContainerLock` (shared/exclusive, per name, under `RUNTIME_DIR`), `BuildLock` (per image and arch) and `CacheLock` (the whole download cache: shared by its writers, exclusive for whatever deletes layer blobs), both under `BASE_CACHE_DIR`, so they hold across runtime folders that share a cache. Non-blocking, except that cache writers retry their shared `CacheLock` for `CACHE_WRITER_WAIT` seconds, so a short collection of removed layers does not refuse them. A shared holder does not overwrite a live holder's line in the lock file, so busy messages name the right command. |
 | `paths.py` | Container layout helpers, `[container:]path` specs, `pin_path()`, overlap checks. |
 | `guestfile.py` | Read a file the way the guest sees it (chroot-style symlink following, capped, FIFO-safe). |
-| `l2s.py` | Rewrite proot link2symlink targets after a rootfs moves. |
+| `l2s.py` | Rewrite proot link2symlink targets after a rootfs moves; `is_l2s_store_name()` knows proot's store file names. |
 | `shm.py`, `sysdata.py` | Host-side directories bound into the guest as `/dev/shm` and fake `/proc` / `/sys` files. `sysdata` rebuilds the fake `stat` and `uptime` from the host's `/proc/cpuinfo` at every login, so their CPU list matches it. |
 | `session.py` | Session registry: one JSON file per PID, liveness by inherited `flock`. |
 | `arch.py` | CPU detection, ELF probing, QEMU emulator selection, proot binary lookup. |
@@ -363,6 +365,13 @@ locks, `pin_path` both ends, and then work only through `dirfd`.
 layout. Restore commits only on success: it builds the container in a
 staging dir and renames it into place, as install does, after removing an
 existing one completely (`clear_container`).
+
+`backup --type raw` and `--type oci` walk and pack the container with the same
+code, with names relative to the rootfs and without what `backup_image`
+excludes. For `oci` the pack goes into a `LayerSpool` first; then the image
+documents and the layer are written to the archive. The layer is gzipped in an
+uncompressed archive and a plain tar in a compressed one. `install` takes both
+types back; `restore` refuses them and says so.
 
 **ps / kill.** Both read `session.active_sessions()`. `kill` signals only
 tracked sessions, finds members by the inherited registry fd, and escalates

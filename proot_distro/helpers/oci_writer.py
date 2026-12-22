@@ -18,8 +18,8 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 #
 
-# Architecture: Final-stage output writers for `build`. Two output
-# variants are supported:
+# Architecture: Final-stage output writers for `build`, and the OCI
+# archive `backup --type oci` writes. Two output variants are supported:
 #
 #   - Variant A (`store_in_cache`): writes a manifest JSON to
 #     MANIFEST_CACHE_DIR/<key>.json in the same shape that
@@ -33,9 +33,12 @@
 #     This is the same format `_extract_oci()` in
 #     commands/install_local.py already consumes, so a tarball written
 #     by `build -o` can be fed straight back into `install`. The
-#     archive is also `docker load`-compatible.
+#     archive is also `docker load`-compatible. `backup` has its layer
+#     in a temporary file rather than in the cache, and writes the same
+#     layout through write_image_layout().
 
 import hashlib
+import io
 import os
 import tarfile
 
@@ -62,8 +65,9 @@ def build_manifest_and_config(image_config, layers, arch_name):
     appends one entry per dispatched instruction so the count of
     non-empty-layer entries already matches len(layers)). `layers` is
     the ordered list of {"digest", "size", "diff_id"} entries for
-    this image. `arch_name` is the Docker arch name (e.g. "arm64",
-    "amd64", "386").
+    this image, each with a "media_type" too when it is not a gzipped
+    tar. `arch_name` is the Docker arch name (e.g. "arm64", "amd64",
+    "386").
 
     Returns (manifest_dict, image_config_dict). The image_config has
     `architecture`, `os`, and `rootfs.diff_ids` populated and carries
@@ -95,7 +99,7 @@ def build_manifest_and_config(image_config, layers, arch_name):
         },
         "layers": [
             {
-                "mediaType": OCI_LAYER_MEDIA,
+                "mediaType": l.get("media_type", OCI_LAYER_MEDIA),
                 "digest": l["digest"],
                 "size": l["size"],
             }
@@ -178,6 +182,34 @@ def write_oci_archive_fileobj(fileobj, manifest, image_config, image_ref):
 
 def _write_oci_archive(fileobj, mode, manifest, image_config, image_ref):
     """Write one OCI archive to an already-open binary file object."""
+    with tarfile.open(fileobj=fileobj, mode=mode) as tf:
+        write_image_layout(
+            tf, manifest, image_config, image_ref, _add_cached_layer
+        )
+
+
+def _add_cached_layer(tf, layer, arcname):
+    """Add the blob of *layer* to *tf*, out of the layer cache.
+
+    The archive is content-addressed for whoever loads it, so a blob is
+    packed only if it still hashes to the name the manifest gives it. The
+    bytes packed come off the descriptor the check was made on, so they
+    are the bytes that were hashed.
+    """
+    src_fd = open_required_layer(layer["digest"], what="Layer blob")
+    try:
+        _add_fd(tf, src_fd, arcname)
+    finally:
+        os.close(src_fd)
+
+
+def write_image_layout(tf, manifest, image_config, image_ref, add_layer):
+    """Add the members of one image's OCI layout to the open archive *tf*.
+
+    ``add_layer(tf, layer, arcname)`` is called for each layer of the
+    manifest, in order, and adds its blob as *arcname*. Where the blob
+    comes from, and that its bytes match its digest, is the caller's part.
+    """
     config_bytes = canonical_json(image_config)
     manifest_bytes = canonical_json(manifest)
     config_digest_hex = hashlib.sha256(config_bytes).hexdigest()
@@ -212,32 +244,16 @@ def _write_oci_archive(fileobj, mode, manifest, image_config, image_ref):
         _build_docker_manifest(manifest, config_digest_hex, image_ref)
     )
 
-    with tarfile.open(fileobj=fileobj, mode=mode) as tf:
-        # oci-layout first so our own install probe detects the
-        # OCI format on the first member it sees.
-        _add_bytes(tf, "oci-layout", oci_layout_bytes)
-        _add_bytes(tf, "index.json", index_bytes)
-        _add_bytes(tf, "manifest.json", docker_manifest_bytes)
-        _add_bytes(
-            tf, f"blobs/sha256/{manifest_digest_hex}", manifest_bytes,
-        )
-        _add_bytes(
-            tf, f"blobs/sha256/{config_digest_hex}", config_bytes,
-        )
-        for layer in manifest["layers"]:
-            hex_digest = layer["digest"].split(":", 1)[1]
-            # The archive is content-addressed for whoever loads it,
-            # so a blob is packed only if it still hashes to the name
-            # the manifest gives it.
-            # The descriptor the check was made on, so the bytes
-            # packed are the bytes that were hashed.
-            src_fd = open_required_layer(
-                layer["digest"], what="Layer blob"
-            )
-            try:
-                _add_fd(tf, src_fd, f"blobs/sha256/{hex_digest}")
-            finally:
-                os.close(src_fd)
+    # oci-layout first so our own install probe detects the
+    # OCI format on the first member it sees.
+    _add_bytes(tf, "oci-layout", oci_layout_bytes)
+    _add_bytes(tf, "index.json", index_bytes)
+    _add_bytes(tf, "manifest.json", docker_manifest_bytes)
+    _add_bytes(tf, f"blobs/sha256/{manifest_digest_hex}", manifest_bytes)
+    _add_bytes(tf, f"blobs/sha256/{config_digest_hex}", config_bytes)
+    for layer in manifest["layers"]:
+        hex_digest = layer["digest"].split(":", 1)[1]
+        add_layer(tf, layer, f"blobs/sha256/{hex_digest}")
 
 
 def _build_docker_manifest(manifest, config_digest_hex, image_ref):
@@ -267,29 +283,25 @@ def _build_docker_manifest(manifest, config_digest_hex, image_ref):
     return [entry]
 
 
-def _add_bytes(tf, arcname, data):
-    import io
+def blob_member(arcname, size):
+    """The tar header of one file of the layout, *size* bytes long."""
     tinfo = tarfile.TarInfo(arcname)
-    tinfo.size = len(data)
+    tinfo.size = size
     tinfo.mode = 0o644
     tinfo.mtime = 0
     tinfo.uid = 0
     tinfo.gid = 0
     tinfo.uname = ""
     tinfo.gname = ""
-    tf.addfile(tinfo, io.BytesIO(data))
+    return tinfo
+
+
+def _add_bytes(tf, arcname, data):
+    tf.addfile(blob_member(arcname, len(data)), io.BytesIO(data))
 
 
 def _add_fd(tf, src_fd, arcname):
     """Add the open file *src_fd* to *tf* under *arcname*."""
-    st = os.fstat(src_fd)
-    tinfo = tarfile.TarInfo(arcname)
-    tinfo.size = st.st_size
-    tinfo.mode = 0o644
-    tinfo.mtime = 0
-    tinfo.uid = 0
-    tinfo.gid = 0
-    tinfo.uname = ""
-    tinfo.gname = ""
+    tinfo = blob_member(arcname, os.fstat(src_fd).st_size)
     os.lseek(src_fd, 0, os.SEEK_SET)
     tf.addfile(tinfo, open(src_fd, "rb", closefd=False))

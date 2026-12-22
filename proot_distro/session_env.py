@@ -57,8 +57,14 @@ _UNSET = object()
 # of its own that every login shell ran as a command.
 _VALID_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-# The snippet /etc/profile sources to re-export the proot-distro vars.
+# The snippet /etc/profile sources to re-export the proot-distro vars,
+# and the name it had when it only set PATH.
 _PROFILE_SNIPPET = "termux-profile.sh"
+_LEGACY_PROFILE_SNIPPET = "termux-prefix.sh"
+
+# Both, for `backup`: they hold what one session on this device was given,
+# --env values included, and are not part of the container's own content.
+PROFILE_SNIPPETS = (_PROFILE_SNIPPET, _LEGACY_PROFILE_SNIPPET)
 
 
 # Android system environment variables harvested from the launching
@@ -278,7 +284,7 @@ def _write_profile_snippet(profile_fd: int, env: dict,
     """Compose and write termux-profile.sh under the open profile.d fd."""
     # Remove the legacy filename (PATH-only era) so a previously-used
     # container doesn't keep sourcing stale content.
-    dirfd.unlink_quietly(profile_fd, "termux-prefix.sh")
+    dirfd.unlink_quietly(profile_fd, _LEGACY_PROFILE_SNIPPET)
     termux_bin = f"{TERMUX_PREFIX}/bin"
 
     lines = []

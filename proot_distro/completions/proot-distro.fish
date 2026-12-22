@@ -251,6 +251,11 @@ complete -c proot-distro -f -n '__fish_seen_subcommand_from backup' \
     -s c -l compress   -r -d 'Compression algorithm' \
     -a 'gzip\tgzip bzip2\tbzip2 xz\txz zstd\tzstd none\tNo compression'
 complete -c proot-distro -f -n '__fish_seen_subcommand_from backup' \
+    -l type            -x -d 'Kind of archive' \
+    -a 'normal\t"For restore" oci\t"Image for Docker or install" raw\t"Files only"'
+complete -c proot-distro -f -n '__fish_seen_subcommand_from backup' \
+    -s t -l tag        -x -d 'Image name, with --type oci'
+complete -c proot-distro -f -n '__fish_seen_subcommand_from backup' \
     -s v -l verbose    -d 'Print each archived file'
 complete -c proot-distro -f -n '__fish_seen_subcommand_from backup' \
     -s q -l quiet      -d 'Suppress non-error output'
@@ -491,6 +496,8 @@ complete -c pd -f -n '__fish_seen_subcommand_from kill' -s h -l help    -d 'Show
 complete -c pd -f -n '__fish_seen_subcommand_from backup' -a '(__proot_distro_containers)' -d 'Container'
 complete -c pd -n   '__fish_seen_subcommand_from backup' -s o -l output    -r -d 'Output archive file'
 complete -c pd -f -n '__fish_seen_subcommand_from backup' -s c -l compress -r -d 'Compression type' -a 'gzip bzip2 xz zstd none'
+complete -c pd -f -n '__fish_seen_subcommand_from backup' -l type          -x -d 'Kind of archive' -a 'normal oci raw'
+complete -c pd -f -n '__fish_seen_subcommand_from backup' -s t -l tag      -x -d 'Image name, with --type oci'
 complete -c pd -f -n '__fish_seen_subcommand_from backup' -s v -l verbose -d 'Verbose output'
 complete -c pd -f -n '__fish_seen_subcommand_from backup' -s q -l quiet   -d 'Suppress non-error output'
 complete -c pd -f -n '__fish_seen_subcommand_from backup' -s h -l help    -d 'Show help'

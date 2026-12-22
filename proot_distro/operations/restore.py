@@ -105,6 +105,13 @@ _MAGIC_COMPRESS = (
 # Legacy archive prefix.
 _LEGACY_PREFIX = "installed-rootfs"
 
+# Said when a file is not a container backup. `backup` writes archives of
+# two more types, and neither is one.
+_INSTALL_HINT = (
+    f"An OCI image or a plain rootfs archive, such as 'backup --type' can "
+    f"write, is installed with '{PROGRAM_NAME} install'."
+)
+
 # How much of a `manifest.json` member is worth holding in memory. The
 # archive is a stranger's file -- someone hands the user a backup and
 # `restore` is what opens it -- so its member sizes are its own choice,
@@ -671,11 +678,13 @@ def _restore(archive_path, archive_file, context,
                     context.error(
                         f"Cannot restore: provided file has invalid "
                         f"structure. Only archives created by "
-                        f"'{PROGRAM_NAME} backup' are supported.",
+                        f"'{PROGRAM_NAME} backup' are supported. "
+                        f"{_INSTALL_HINT}",
                         phase="extract", resource=archive,
                     )
                     raise IntegrityFailure(
-                        "backup archive has invalid structure"
+                        f"backup archive has invalid structure. "
+                        f"{_INSTALL_HINT}"
                     )
 
                 container_name, parts = _dest_path(member.name)
@@ -856,7 +865,7 @@ def _restore(archive_path, archive_file, context,
             context.error(
                 f"Cannot restore: archive does not contain a container "
                 f"rootfs. Only archives created by '{PROGRAM_NAME} backup' "
-                f"are supported.",
+                f"are supported. {_INSTALL_HINT}",
                 phase="extract", resource=archive,
             )
             raise IntegrityFailure(

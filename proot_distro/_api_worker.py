@@ -432,7 +432,9 @@ def _backup(options: dict) -> dict:
             options["name"],
             output_path=output,
             output_file=output_stream,
+            archive_type=options.get("archive_type", "normal"),
             compression=compression,
+            tag=options.get("tag"),
         )
     finally:
         if output_stream is not None:

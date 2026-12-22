@@ -148,7 +148,7 @@ name a host file called `a:b` in the current directory, write `./a:b`.
 | `copy(SOURCE, DESTINATION, recursive=False)` | Copy a file, or a directory with `recursive=True`. |
 | `move(SOURCE, DESTINATION)` | Move a file or directory. |
 | `sync(SOURCE, DESTINATION, checksum=False, delete=False)` | Make the destination match the source. |
-| `backup(NAME, OUTPUT, compression=None)` | Write a backup to a new file or a writable binary stream. |
+| `backup(NAME, OUTPUT, archive_type="normal", compression=None, tag=None)` | Write a backup to a new file or a writable binary stream. |
 | `restore(ARCHIVE)` | Restore one container from a backup file or readable binary stream. |
 
 ```python
@@ -177,6 +177,23 @@ For a path, compression is chosen from the file name. For a stream, the
 default is no compression. Pass `"gzip"`, `"bzip2"`, `"xz"` or `"zstd"`
 explicitly when you want it.
 
+`archive_type` chooses what is written:
+
+* `"normal"` is a backup for `restore()`.
+* `"oci"` is an image for `install()` or `docker load`. `tag` names it. The
+  default name is `localhost/<container>:latest`.
+* `"raw"` is a plain archive of the container's files.
+
+```python
+pd.backup("my-container", "./my-app.tar", archive_type="oci", tag="my-app:1.0")
+pd.install("./my-app.tar", name="my-copy")
+```
+
+The last two leave out what was added to the container for this device: the
+values of `env` given to its last session, and the entries for the Android user
+and groups in `/etc/passwd` and similar files. `restore()` does not accept
+them.
+
 A container can be backed up while its sessions run. A problem with one file
 does not stop the backup: the call still succeeds, and the rest of the archive
 is complete. Each problem is reported as a warning event naming the file:
@@ -186,6 +203,10 @@ is complete. Each problem is reported as a warning event naming the file:
 * A file that grew while it was read is cut off at its earlier size. One that
   got shorter, or could not be read to the end, ends in zeros. One changed in
   place may mix old and new content.
+
+An `"oci"` archive can also leave out image settings that are not valid, and
+files whose name starts with `.wh.`, which an image cannot hold. Both are
+reported the same way.
 
 These events have `phase="archive"` and the entry's archive path as
 `resource` (the container name if that path is over 4096 bytes long). After

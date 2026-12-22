@@ -192,9 +192,14 @@ _proot_distro() {
                 -c|--compress)
                     COMPREPLY=($(compgen -W "gzip bzip2 xz zstd none" -- "${cur}"))
                     return ;;
+                --type)
+                    COMPREPLY=($(compgen -W "normal oci raw" -- "${cur}"))
+                    return ;;
+                -t|--tag)
+                    return ;;
             esac
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=($(compgen -W "-o --output -c --compress -v --verbose -q --quiet -h --help" -- "${cur}"))
+                COMPREPLY=($(compgen -W "-o --output -c --compress --type -t --tag -v --verbose -q --quiet -h --help" -- "${cur}"))
             else
                 COMPREPLY=($(compgen -W "$(_proot_distro_get_containers)" -- "${cur}"))
             fi

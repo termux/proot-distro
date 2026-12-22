@@ -63,6 +63,7 @@ _EXPORTS = {
     "derive_alias": "refs",
     "download_blob": "layers",
     "env_basic_auth": "transport",
+    "fit_path_component": "refs",
     "get_auth_token": "transport",
     "image_cache_entry": "cache",
     "insecure_for": "transport",

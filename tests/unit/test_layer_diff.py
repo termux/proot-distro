@@ -3,6 +3,8 @@
 
 import builtins
 import errno
+import gzip
+import hashlib
 import io
 import os
 import tarfile
@@ -268,3 +270,26 @@ def test_an_interrupted_pack_raises_the_interrupt(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         layer_diff._pack_stream(out, 4, populate)
     assert os.listdir(str(out_dir)) == []
+
+
+@pytest.mark.parametrize("level", [1, 9])
+def test_layer_stream_describes_both_the_gzip_data_and_the_tar(level):
+    out = io.BytesIO()
+    with layer_diff.layer_stream(out, level=level) as (tf, layer):
+        info = tarfile.TarInfo("f")
+        info.size = 5000
+        tf.addfile(info, io.BytesIO(b"x" * 5000))
+    data = out.getvalue()
+    tar = gzip.decompress(data)
+    assert (layer.size, layer.tar_size) == (len(data), len(tar))
+    assert layer.digest == "sha256:" + hashlib.sha256(data).hexdigest()
+    assert layer.diff_id == "sha256:" + hashlib.sha256(tar).hexdigest()
+
+
+def test_layer_stream_leaves_the_callers_file_open_on_an_error():
+    out = io.BytesIO()
+    with pytest.raises(KeyError):
+        with layer_diff.layer_stream(out) as (_tf, layer):
+            raise KeyError
+    assert not out.closed
+    assert layer.digest == ""

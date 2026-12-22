@@ -38,10 +38,15 @@
 # rootfs is then resolved once for the whole set, by whoever pinned it. The
 # path form is for a caller that holds only a name (optionally with the
 # rootfs descriptor to start from) and does a single fixup.
+#
+# strip_android_ids() is register_android_ids_at() undone, for a rootfs
+# that leaves the device: the names in those entries are the invoking
+# user's own. It sits here so the two cannot drift apart.
 
 import grp
 import os
 import pwd
+import re
 import stat
 
 from proot_distro import dirfd
@@ -291,3 +296,35 @@ def register_android_ids_at(etc_fd: int) -> None:
             etc_fd, "gshadow", f"aid_{gname}:*::root,aid_{username_result}\n"
         )
 
+
+# The entries register_android_ids_at() adds, as whole lines. Each is told
+# by more than its `aid_` name, since an image may ship a group called
+# aid_inet of its own and that one is the image's: a user has the "Termux"
+# comment field, a password entry the date written above, and a group the
+# aid_ user among its members. A member added to the group since does not
+# hide it.
+_ANDROID_ID_LINES = {
+    "passwd": rb"aid_[^:\n]*:[^:\n]*:[0-9]+:[0-9]+:Termux:[^\n]*",
+    "shadow": rb"aid_[^:\n]*:[^:\n]*:18446:[^\n]*",
+    "group": rb"aid_[^:\n]*:[^:\n]*:[0-9]+:(?:[^,\n]*,)*aid_[^\n]*",
+    "gshadow":
+        rb"aid_[^:\n]*:[^:\n]*:[^:\n]*:(?:[^,\n]*,)*aid_[^\n]*",
+}
+_ANDROID_ID_RES = {
+    name: re.compile(rb"^" + line + rb"(?:\n|\Z)", re.MULTILINE)
+    for name, line in _ANDROID_ID_LINES.items()
+}
+
+# The files strip_android_ids() is for, below /etc. The ones ending in
+# '-' are the copies the shadow tools keep of the file they last changed.
+ID_FILE_NAMES = tuple(
+    name + end for name in _ANDROID_ID_LINES for end in ("", "-")
+)
+
+
+def strip_android_ids(name: str, content: bytes) -> bytes:
+    """*content* of /etc/<name> without what register_android_ids_at() added.
+
+    *name* is one of ID_FILE_NAMES. Every other line stays as it is.
+    """
+    return _ANDROID_ID_RES[name.rstrip("-")].sub(b"", content)

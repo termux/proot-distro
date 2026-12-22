@@ -289,6 +289,12 @@ def _backup(sub):
         # argparse to answer with a bare "invalid choice".
         choices=["gzip", "bzip2", "xz", "zstd", "none"], metavar="TYPE",
     )
+    # Long only: -t is the tag, as it is for build.
+    p.add_argument(
+        "--type", dest="archive_type", default="normal",
+        choices=["normal", "oci", "raw"], metavar="TYPE",
+    )
+    p.add_argument("-t", "--tag", metavar="NAME[:TAG]")
     vq = p.add_mutually_exclusive_group()
     vq.add_argument("-v", "--verbose", action="store_true")
     vq.add_argument("-q", "--quiet", action="store_true")

@@ -259,3 +259,31 @@ def test_required_args_for_switches_on_image_flag():
     # Every other command falls through to the static table.
     assert parser.required_args_for("install", SimpleNamespace()) == \
         parser.REQUIRED_ARGS["install"]
+
+
+# --- backup --type / --tag -------------------------------------------------
+
+def test_backup_type_and_tag():
+    p = parser.build_parser()
+    args, unknown = p.parse_known_args(["backup", "box"])
+    assert (args.archive_type, args.tag, unknown) == ("normal", None, [])
+
+    args, unknown = p.parse_known_args(
+        ["bak", "--type", "oci", "-t", "me/app:1", "box"]
+    )
+    assert (args.archive_type, args.tag) == ("oci", "me/app:1")
+    assert (args.container_name, unknown) == ("box", [])
+
+    args, _ = p.parse_known_args(["backup", "box", "--type=raw"])
+    assert args.archive_type == "raw"
+
+
+def test_backup_type_is_one_of_the_operations_types():
+    from proot_distro.operations.backup import BACKUP_TYPES
+
+    p = parser.build_parser()
+    for name in BACKUP_TYPES:
+        args, _ = p.parse_known_args(["backup", "box", "--type", name])
+        assert args.archive_type == name
+    with pytest.raises(SystemExit):
+        p.parse_known_args(["backup", "box", "--type", "zip"])

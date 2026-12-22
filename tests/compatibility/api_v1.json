@@ -6,7 +6,7 @@
       "members": {
         "backup": {
           "kind": "method",
-          "signature": "(self, name: str, output: Union[str, os.PathLike[str], BinaryIO], *, compression: Optional[str] = None, cancel_event: Optional[CancellationToken] = None) -> BackupResult"
+          "signature": "(self, name: str, output: Union[str, os.PathLike[str], BinaryIO], *, archive_type: str = 'normal', compression: Optional[str] = None, tag: Optional[str] = None, cancel_event: Optional[CancellationToken] = None) -> BackupResult"
         },
         "build": {
           "kind": "method",

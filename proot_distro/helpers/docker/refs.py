@@ -39,7 +39,7 @@
 # perfectly good reference -- was refused.
 #
 # The rest (canonical_ref, parse_image_ref, with_explicit_tag,
-# derive_alias) are total. They are also handed strings nothing
+# derive_alias, fit_path_component) are total. They are also handed strings nothing
 # validated: a container's manifest.json, a manifest-cache entry, and
 # whatever `remove --image` was given, which may be an image ID. A cache
 # key or a lookup must not raise on one, so a valid reference gets the
@@ -391,6 +391,26 @@ def with_explicit_tag(image_ref: str) -> str:
     """
     last = image_ref.split("/")[-1]
     return image_ref if ":" in last else image_ref + ":latest"
+
+
+def fit_path_component(text: str) -> str:
+    """Make one valid repository path component out of *text*, or ''.
+
+    For a reference named after something the grammar does not hold for: a
+    build directory (`build` without --tag) or a container (`backup
+    --type oci`). Lowercase, anything outside [a-z0-9._-] turned into
+    '-', a run of separators Docker does not allow ('._', '_-', '___')
+    collapsed into one '-' as runs of '-' always were, and none left at
+    either end. '' when nothing of it can be kept.
+    """
+    text = re.sub(r"[^a-z0-9_.\-]", "-", text.lower())
+    text = re.sub(
+        r"[._-]+",
+        lambda m: (m.group() if re.fullmatch(r"[._]|__|-+", m.group())
+                   else "-"),
+        text,
+    )
+    return re.sub(r"-+", "-", text).strip("._-")
 
 
 def derive_alias(image_ref: str) -> str:
