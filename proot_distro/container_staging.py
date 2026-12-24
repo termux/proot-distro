@@ -79,7 +79,9 @@ from proot_distro.operation_errors import (
     AlreadyExistsFailure, OperationFailure,
 )
 from proot_distro.paths import container_entry_lstat, open_container_dir
-from proot_distro.progress import clear_bar, draw_count_bar
+from proot_distro.progress import (
+    clear_bar, draw_count_bar, progress_active,
+)
 
 _PREFIX = ".pd-staging"
 _STAGING_NAME = re.compile(
@@ -247,7 +249,7 @@ def _taken_message(target: str, replacement) -> str:
 
 
 def remove_left(name: str, what: str, context, *, phase, resource,
-                interrupted=False, on_remove=None) -> None:
+                interrupted=False, before=None, on_remove=None) -> None:
     """Remove CONTAINERS_DIR/<name>, a staging name, and say what is left.
 
     *what* names it for the user: "the unfinished container", "the old
@@ -255,14 +257,18 @@ def remove_left(name: str, what: str, context, *, phase, resource,
     removal and a second one stop it. Whatever is left is no container,
     and the next install, restore or clear-cache removes it once this
     process has ended; the user is told so. *on_remove* is called with
-    each entry removed.
+    each entry removed, and *before* with the path each time the removal
+    starts: a second time when an interrupt made it start over.
     """
     path = os.path.join(CONTAINERS_DIR, name)
+
+    def remove() -> None:
+        if before is not None:
+            before(path)
+        statedir.remove_state_tree(path, on_remove=on_remove)
+
     try:
-        finish_cleanup(
-            lambda: statedir.remove_state_tree(path, on_remove=on_remove),
-            interrupted=interrupted,
-        )
+        finish_cleanup(remove, interrupted=interrupted)
     finally:
         if container_entry_lstat(name) is not None:
             context.error(
@@ -302,10 +308,10 @@ def clear_container(name: str, replacement: Replacement, context, *,
     container's lock: the old container goes before the new one is
     written, so the two never take up space at the same time. It is
     renamed aside in one step, so from then on nothing is listed or
-    entered under the name, and removed from there, with a running count
-    like the one the in-place clear used to draw. A first Ctrl-C lets the
-    removal finish and a second one stops it (remove_left); either way
-    the name is already free, and what is left goes to the sweep.
+    entered under the name, and removed from there, with a bar that shows
+    how much of it has gone. A first Ctrl-C lets the removal finish and a
+    second one stops it (remove_left); either way the name is already
+    free, and what is left goes to the sweep.
     *replacement* records the old container as gone together with the
     rename aside (Replacement). A Ctrl-C pressed during that rename is
     raised once it is over, and counts as the first: the removal still
@@ -332,19 +338,31 @@ def clear_container(name: str, replacement: Replacement, context, *,
         raise _refused_aside(name, exc) from exc
     finally:
         os.close(containers_fd)
-    count = 0
+    done = total = 0
     clear_bar()
 
+    def measure(path) -> None:
+        # The count so far used to stand in for the total too, so the bar
+        # read 100% from the first file on. A real total takes a walk of
+        # its own, which is part of what remove_left() runs: a Ctrl-C
+        # during it must not leave the old container to the sweep. That
+        # one starts the removal over, for what is left by then. Without a
+        # count there is no bar.
+        nonlocal total
+        left = statedir.count_state_tree(path) if progress_active() else 0
+        total = done + left if left else 0
+
     def counted(_rel) -> None:
-        nonlocal count
-        count += 1
-        draw_count_bar(count, count, label="Removing old rootfs",
-                       phase=phase, resource=resource)
+        nonlocal done
+        done += 1
+        if total:
+            draw_count_bar(done, total, label="Removing old rootfs",
+                           phase=phase, resource=resource)
 
     try:
         remove_left(aside, "the old container", context, phase=phase,
                     resource=resource, interrupted=stopped is not None,
-                    on_remove=counted)
+                    before=measure, on_remove=counted)
     finally:
         clear_bar()
     if stopped is not None:

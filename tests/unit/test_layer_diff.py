@@ -214,6 +214,25 @@ def test_write_layer_tar_refuses_a_shrinking_l2s_backing_file(
     _assert_nothing_published(out)
 
 
+def test_write_files_layer_refuses_a_file_that_shrinks(tmp_path, monkeypatch):
+    root, out = _shrinking_tree(tmp_path)
+    os.makedirs(os.path.dirname(out))
+    shrinks = os.path.join(root, "a", "shrinks")
+    real = layer_diff.dirfd.open_regular_at
+
+    def open_regular_at(*args, **kwargs):
+        opened = real(*args, **kwargs)
+        os.truncate(shrinks, 0)
+        return opened
+
+    monkeypatch.setattr(layer_diff.dirfd, "open_regular_at",
+                        open_regular_at)
+
+    with pytest.raises(OSError, match=r"^'opt/f' shrank by 8192 byte"):
+        layer_diff.write_files_layer({"opt/f": file_map_entry(shrinks)}, out)
+    _assert_nothing_published(out)
+
+
 def test_write_layer_tar_refuses_a_file_it_cannot_read(
         tmp_path, monkeypatch):
     root, out = _shrinking_tree(tmp_path)
@@ -261,7 +280,7 @@ def test_an_interrupted_pack_raises_the_interrupt(tmp_path):
     out_dir.mkdir()
     out = str(out_dir / "layer.tar.gz")
 
-    def populate(tf):
+    def populate(tf, _on_read):
         info = tarfile.TarInfo("f")
         info.size = 4
         tf.addfile(info, io.BytesIO(b"data"))

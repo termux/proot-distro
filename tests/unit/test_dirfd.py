@@ -575,6 +575,61 @@ def test_rmtree_at_reports_every_removal(tmp_path):
     assert seen.index("d/f") < seen.index("d")
 
 
+def _count_and_remove(parent, name):
+    """(what count_removal_at() said, what rmtree_at() then removed)."""
+    seen = []
+    fd = dirfd.opendir(str(parent))
+    try:
+        counted = dirfd.count_removal_at(fd, name)
+        assert dirfd.rmtree_at(fd, name, force=True, on_remove=seen.append)
+    finally:
+        os.close(fd)
+    return counted, len(seen)
+
+
+def test_count_removal_at_is_what_rmtree_at_removes(tmp_path):
+    root = tmp_path / "root"
+    (root / "d" / "empty").mkdir(parents=True)
+    (root / "d" / "f").write_text("f")
+    os.symlink("f", str(root / "d" / "link"))
+    os.mkfifo(str(root / "pipe"))
+
+    assert _count_and_remove(tmp_path, "root") == (6, 6)
+
+
+def test_count_removal_at_goes_into_a_sealed_directory(tmp_path):
+    # rmtree_at(force=True) does, so what is in there is part of the job.
+    # The root of the tree can be sealed as well.
+    root = tmp_path / "root"
+    (root / "sealed" / "deeper").mkdir(parents=True)
+    (root / "sealed" / "deeper" / "f").write_text("f")
+    (root / "sealed" / "deeper").chmod(0o000)
+    (root / "sealed").chmod(0o000)
+    root.chmod(0o000)
+
+    assert _count_and_remove(tmp_path, "root") == (4, 4)
+
+
+def test_count_removal_at_of_something_that_is_no_directory(tmp_path):
+    (tmp_path / "f").write_text("f")
+    assert _count_and_remove(tmp_path, "f") == (1, 1)
+
+
+def test_count_tree_at_leaves_a_sealed_directory_sealed(tmp_path):
+    # Counting for a copy: the source is not the program's to change.
+    sealed = tmp_path / "root" / "sealed"
+    sealed.mkdir(parents=True)
+    (sealed / "f").write_text("f")
+    sealed.chmod(0o000)
+    fd = _fd(tmp_path / "root")
+    try:
+        dirfd.count_tree_at(fd)
+        assert stat.S_IMODE(sealed.stat().st_mode) == 0
+    finally:
+        os.close(fd)
+        sealed.chmod(0o755)
+
+
 # --- remove_tree, the path-taking front door -------------------------------
 
 def test_remove_tree_clears_a_sealed_subtree(tmp_path):

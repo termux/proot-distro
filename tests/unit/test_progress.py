@@ -1,5 +1,6 @@
-# Tests for proot_distro.progress — size formatting and the stream byte
-# counter (the TTY-drawing functions are covered indirectly elsewhere).
+# Tests for proot_distro.progress — size formatting, the stream byte
+# counter and the byte bar that keeps its own count (what the commands
+# draw is in tests/integration/test_progress_bars.py).
 
 import io
 
@@ -78,3 +79,21 @@ def test_structured_progress_capture_works_without_tty(capsys):
         ("Copying", 3, 10, "files", "copy", "box:/tmp"),
     ]
     assert capsys.readouterr() == ("", "")
+
+
+def test_bytes_progress_counts_and_redraws_every_so_often():
+    step = progress.REDRAW_THRESHOLD_BYTES
+    drawn = []
+    with progress.capture_progress_events(lambda *event: drawn.append(event)):
+        bar = progress.BytesProgress(
+            3 * step, noun="packed", phase="layer-pack", resource="box",
+        )
+        bar.draw()
+        for _ in range(3):
+            bar.add(step - 1)       # just short of a redraw
+            bar.add(1)
+
+    assert drawn == [
+        ("packed", done * step, 3 * step, "bytes", "layer-pack", "box")
+        for done in range(4)
+    ]

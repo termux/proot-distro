@@ -19,8 +19,8 @@
 #
 
 # Architecture: Shared TTY progress-bar primitives. Every long-running
-# command (install, backup, restore, copy, sync, build, push) draws the same
-# style of bar — a 20-cell `[####----] NN% A / B` line on stderr,
+# command (install, reset, backup, restore, copy, sync, build, push) draws the
+# same style of bar — a 20-cell `[####----] NN% A / B` line on stderr,
 # anchored by '\r' and erased with '\033[K'. Centralising the format
 # here removes ~7 near-identical copies and ensures a single place to
 # adjust width, throttling, or palette.
@@ -167,6 +167,44 @@ def draw_count_bar(
             f"{done} / {total} {unit}\033[K{C['RST']}")
     sys.stderr.write(line)
     sys.stderr.flush()
+
+
+class BytesProgress:
+    """The bar of one pass over *total* bytes, told of them as they go.
+
+    add() has to count what *total* was summed from. For a pack, both are
+    the content of the files. The tar's headers and padding are not in the
+    total, so a layer that counted them in add() stood at 100% with two
+    thirds of its small files still to be packed.
+
+    The keywords are draw_bytes_bar()'s.
+    """
+
+    def __init__(self, total: int, *, noun: str = "processed",
+                 phase: str = "process", resource=None) -> None:
+        self._total = total
+        self._noun = noun
+        self._phase = phase
+        self._resource = resource
+        self._done = 0
+        self._shown = 0
+
+    def draw(self) -> None:
+        draw_bytes_bar(
+            self._done, self._total, noun=self._noun, phase=self._phase,
+            resource=self._resource,
+        )
+        self._shown = self._done
+
+    def add(self, count: int) -> None:
+        """Count *count* more bytes, redrawing at most once per 256 KiB.
+
+        It is called for every piece read, and a write to stderr for each
+        would be excessive.
+        """
+        self._done += count
+        if self._done - self._shown >= REDRAW_THRESHOLD_BYTES:
+            self.draw()
 
 
 def clear_bar() -> None:

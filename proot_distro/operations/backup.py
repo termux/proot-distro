@@ -113,9 +113,7 @@ from proot_distro.operations import backup_image
 from proot_distro.operations.context import OperationContext
 from proot_distro.operations.locks import operation_lock
 from proot_distro.operations.models import ArchiveBackup
-from proot_distro.progress import (
-    REDRAW_THRESHOLD_BYTES, clear_bar, draw_bytes_bar,
-)
+from proot_distro.progress import BytesProgress, clear_bar
 from proot_distro.locking import ContainerLock
 from proot_distro.names import NAME_RULE_HINT, is_valid_name
 from proot_distro.paths import (
@@ -318,33 +316,6 @@ def _walk_tree(parent_fd, name, arcname, path, visit, skip=(),
     except BaseException:
         dirfd.close_frames(stack)
         raise
-
-
-class _Progress:
-    """The progress bar of one pass over *total* bytes."""
-
-    def __init__(self, total: int, container_name: str) -> None:
-        self._total = total
-        self._container_name = container_name
-        self._done = 0
-        self._shown = 0
-
-    def draw(self) -> None:
-        draw_bytes_bar(
-            self._done, self._total, phase="archive",
-            resource=self._container_name,
-        )
-        self._shown = self._done
-
-    def add(self, count: int) -> None:
-        """Count *count* more bytes, redrawing at most once per 256 KiB.
-
-        It is called for every piece read, and a write to stderr for each
-        would be excessive.
-        """
-        self._done += count
-        if self._done - self._shown >= REDRAW_THRESHOLD_BYTES:
-            self.draw()
 
 
 def _each_entry(container_fd, container_name, rootfs_dir, manifest_path,
@@ -1053,11 +1024,25 @@ def _run_backup(
     # content in place of the symlink). The archive prefix is just the
     # container name (e.g. "ubuntu/"); `.l2s` is left out at the rootfs
     # root because its files are inlined into their referring symlinks.
+    #
+    # What the archive holds once is counted once. A file with several
+    # names is packed under the first, and tarfile makes each later one a
+    # hard-link member with no content. Counting every name put the total
+    # out of reach: with the hundred-odd names of the git binary, the bar
+    # was at a fraction of it when the archive was complete.
     total_size = 0
+    linked = set()
 
-    def _measure(dir_fd, name, _arc, path, st) -> None:
+    def _measure(dir_fd, name, arc, path, st) -> None:
         nonlocal total_size
+        if image_ref is not None and cannot_be_stored(arc):
+            return
         if stat.S_ISREG(st.st_mode):
+            if st.st_nlink > 1:
+                inode = (st.st_dev, st.st_ino)
+                if inode in linked:
+                    return
+                linked.add(inode)
             total_size += st.st_size
             return
         if not stat.S_ISLNK(st.st_mode):
@@ -1087,7 +1072,9 @@ def _run_backup(
 
     def _pack(tf) -> None:
         """Add the container to *tf*: the archive, or an image's layer."""
-        progress = _Progress(total_size, container_name)
+        progress = BytesProgress(
+            total_size, phase="archive", resource=container_name,
+        )
 
         def _archive(dir_fd, name, arc, path, st) -> None:
             if image_ref is not None and cannot_be_stored(arc):
@@ -1154,7 +1141,9 @@ def _write_image(spool, settings, image_ref, output, compression,
     )
     layer = spool.descriptor()
     manifest, config = settings.documents(layer)
-    progress = _Progress(layer["size"], container_name)
+    progress = BytesProgress(
+        layer["size"], phase="archive", resource=container_name,
+    )
     with _open_sink(output, stream_output) as sink, \
             _open_archive(sink, compression, stream_output) as tf:
         write_image_layout(

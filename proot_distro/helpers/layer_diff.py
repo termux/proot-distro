@@ -28,7 +28,7 @@
 # The layer writer streams the tar payload through a 4-stage pipeline
 # in a single pass:
 #
-#   tarfile  ->  [diff_id sha + progress]  ->  gzip  ->  [digest sha]  ->  out file
+#   tarfile  ->  [diff_id sha]  ->  gzip  ->  [digest sha]  ->  out file
 #
 # diff_id is the sha256 of the *uncompressed* tar; digest is the
 # sha256 of the gzipped output (= what the OCI manifest references).
@@ -41,7 +41,11 @@
 # File content goes in through helpers/tar_pack.add_file_member(), so a
 # file that comes up short cannot misalign the stream. Here a short file
 # fails the layer (_require_whole) instead of being packed with zeros,
-# because the layer is cached and may be pushed.
+# because the layer is cached and may be pushed. That is also where the
+# progress bar counts: content read, against the sizes of the files. The
+# tar stream is larger by a header and padding for every entry, and
+# counting it instead had the bar of a layer of small files at 100% for
+# most of the pack.
 #
 # An entry whose name would delete something in a layer is never packed,
 # by either writer (helpers/whiteouts.py). The caller says which ones
@@ -63,9 +67,7 @@ from proot_distro.helpers.whiteouts import (
     WHITEOUT_PREFIX, cannot_be_stored, is_whiteout,
 )
 from proot_distro.l2s import open_l2s_backing, resolve_l2s_target
-from proot_distro.progress import (
-    clear_bar, draw_bytes_bar, progress_active,
-)
+from proot_distro.progress import BytesProgress, clear_bar, progress_active
 
 
 _CRC_CHUNK = 65536
@@ -392,43 +394,25 @@ def _whiteout_paths(deleted, surviving_dirs):
 # Streaming layer-tar writer + progress bar
 # ---------------------------------------------------------------------------
 
-class _ProgressHashTee:
-    """File-like wrapper. write() forwards bytes to `fh`, updates `hasher`,
-    accumulates a byte counter, and triggers an optional progress
-    callback throttled to once per 256 KiB or more.
+class _HashTee:
+    """File-like wrapper. write() forwards bytes to `fh`, updates `hasher`
+    and counts them.
     """
 
-    def __init__(self, fh, hasher, on_progress=None):
+    def __init__(self, fh, hasher):
         self._fh = fh
         self._hasher = hasher
-        self._on_progress = on_progress
         self.count = 0
-        self._last_shown = 0
 
     def write(self, data):
         if isinstance(data, memoryview):
             data = bytes(data)
         self._hasher.update(data)
         self.count += len(data)
-        if self._on_progress is not None:
-            if self.count - self._last_shown >= 262144:
-                self._last_shown = self.count
-                self._on_progress(self.count)
         return self._fh.write(data)
 
     def flush(self):
         return self._fh.flush()
-
-
-def _make_progress_callback(total_size):
-    """Return a (callback, finaliser) pair for a stderr progress bar."""
-    if not progress_active():
-        return (lambda _done: None), (lambda: None)
-
-    def _show(done):
-        draw_bytes_bar(done, total_size, noun="packed", phase="layer-pack")
-
-    return _show, clear_bar
 
 
 class LayerDigests:
@@ -445,7 +429,7 @@ class LayerDigests:
 
 
 @contextlib.contextmanager
-def layer_stream(out_fh, *, on_progress=None, level=9):
+def layer_stream(out_fh, *, level=9):
     """Yield (TarFile, LayerDigests) for a gzipped layer sent to *out_fh*.
 
     What is added to the TarFile goes through the hash+gzip+hash pipeline
@@ -459,13 +443,11 @@ def layer_stream(out_fh, *, on_progress=None, level=9):
     gz = None
     tf = None
     try:
-        digest_tee = _ProgressHashTee(out_fh, digest_h)
+        digest_tee = _HashTee(out_fh, digest_h)
         gz = gzip.GzipFile(
             fileobj=digest_tee, mode="wb", mtime=0, compresslevel=level,
         )
-        diff_id_tee = _ProgressHashTee(
-            gz, diff_id_h, on_progress=on_progress,
-        )
+        diff_id_tee = _HashTee(gz, diff_id_h)
         tf = tarfile.open(fileobj=diff_id_tee, mode="w|")
         yield tf, result
         tf.close()
@@ -494,13 +476,13 @@ def layer_stream(out_fh, *, on_progress=None, level=9):
     result.tar_size = diff_id_tee.count
 
 
-def _pack_stream(out_path, total_uncompressed, populate):
-    """Run `populate(tf)` against a tarfile.TarFile that streams its
-    output through a hash+gzip+hash pipeline into `out_path`.
+def _pack_stream(out_path, total_content, populate):
+    """Run `populate(tf, on_read)` against a tarfile.TarFile that streams
+    its output through a hash+gzip+hash pipeline into `out_path`.
 
-    `total_uncompressed` is the expected number of tar payload bytes
-    (sum of regular-file sizes) used only for the progress bar.
-    Headers and padding add a small constant overhead beyond this.
+    `total_content` is the expected number of bytes of file content,
+    used only for the progress bar, and `on_read` is what to call with
+    the size of each piece of that content as it is packed.
 
     Returns (digest, gzipped_size, diff_id).
 
@@ -515,19 +497,57 @@ def _pack_stream(out_path, total_uncompressed, populate):
     directory with O_NOFOLLOW, creates the temporary O_EXCL off the
     descriptor it validated, and never names it again.
     """
-    show, clear = _make_progress_callback(total_uncompressed)
+    progress = BytesProgress(
+        total_content, noun="packed", phase="layer-pack",
+    )
     try:
         with atomic_write(out_path, "wb") as out_fh:
-            with layer_stream(out_fh, on_progress=show) as (tf, layer):
-                populate(tf)
+            with layer_stream(out_fh) as (tf, layer):
+                populate(tf, progress.add)
     finally:
-        clear()
+        clear_bar()
     return layer.digest, layer.size, layer.diff_id
 
 
 # ---------------------------------------------------------------------------
 # Public layer writers
 # ---------------------------------------------------------------------------
+
+def _content_size(parents, rootfs, rels, rootfs_fd):
+    """The bytes of file content _add_entry() will read for *rels*.
+
+    Off the same descriptors the pack reads through: naming the entries
+    by path would resolve every component of every one all over again. An
+    l2s symlink has the size of its backing file, which is packed in its
+    place.
+    """
+    total = 0
+    for rel in rels:
+        parent_rel, _, name = rel.rpartition("/")
+        dir_fd = parents.open(parent_rel)
+        if dir_fd is None:
+            continue
+        try:
+            st = dirfd.lstat_at(dir_fd, name)
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+            if not stat.S_ISLNK(st.st_mode):
+                continue
+            target = os.readlink(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        l2s_path = resolve_l2s_target(
+            os.path.join(rootfs, rel), target, rootfs,
+        )
+        if l2s_path is None:
+            continue
+        opened = open_l2s_backing(rootfs, l2s_path, rootfs_fd=rootfs_fd)
+        if opened is not None:
+            fd, backing_st = opened
+            os.close(fd)
+            total += backing_st.st_size
+    return total
+
 
 def write_layer_tar(rootfs, paths_to_pack, deleted, out_path,
                     opaque_dirs=(), *, rootfs_fd=None):
@@ -558,31 +578,19 @@ def write_layer_tar(rootfs, paths_to_pack, deleted, out_path,
     except OSError:
         parents = None
 
-    # The progress denominator comes off the same descriptors the pack
-    # reads through: os.lstat(os.path.join(rootfs, rel)) resolved every
-    # component of every entry by name all over again.
-    total = 0
-    if parents is not None:
-        for rel in sorted_paths:
-            parent_rel, _, name = rel.rpartition("/")
-            dir_fd = parents.open(parent_rel)
-            if dir_fd is None:
-                continue
-            try:
-                st = dirfd.lstat_at(dir_fd, name)
-            except OSError:
-                continue
-            if stat.S_ISREG(st.st_mode):
-                total += st.st_size
-
-    def _populate(tf):
+    def _populate(tf, on_read):
         for rel in sorted_paths:
             if parents is not None:
-                _add_entry(tf, parents, rootfs, rel, rootfs_fd=rootfs_fd)
+                _add_entry(tf, parents, rootfs, rel, rootfs_fd=rootfs_fd,
+                           on_read=on_read)
         for wh in _whiteout_paths(deleted, opaque_dirs):
             _add_whiteout(tf, wh)
 
     try:
+        # An extra look at every entry, so only for a bar that is drawn.
+        total = 0
+        if parents is not None and progress_active():
+            total = _content_size(parents, rootfs, sorted_paths, rootfs_fd)
         return _pack_stream(out_path, total, _populate)
     finally:
         if parents is not None:
@@ -632,7 +640,7 @@ def write_files_layer(file_map, out_path):
         if entry.get("kind") == "file" and not cannot_be_stored(arcname)
     )
 
-    def _populate(tf):
+    def _populate(tf, on_read):
         # Synthesise parent directory entries so the layer applies
         # cleanly even when intermediate dirs were not COPY'd. Both loops
         # go through layer_path_parts, so a name that escapes the image
@@ -658,7 +666,7 @@ def write_files_layer(file_map, out_path):
                 if (layer_path_parts(arcname) is None
                         or cannot_be_stored(arcname)):
                     continue
-                _add_file_map_entry(tf, arcname, entry, sources)
+                _add_file_map_entry(tf, arcname, entry, sources, on_read)
 
     return _pack_stream(out_path, total, _populate)
 
@@ -696,7 +704,7 @@ def has_stray_whiteout(layer_fd):
 # Per-entry tar emitters
 # ---------------------------------------------------------------------------
 
-def _add_entry(tf, parents, rootfs, rel, *, rootfs_fd=None):
+def _add_entry(tf, parents, rootfs, rel, *, rootfs_fd=None, on_read=None):
     """Add the on-disk entry at <rootfs>/<rel> to the tar by arcname=rel.
 
     *parents* supplies the descriptor of the entry's parent directory, so
@@ -707,6 +715,8 @@ def _add_entry(tf, parents, rootfs, rel, *, rootfs_fd=None):
     follows goes through open_l2s_backing, which re-walks the answer from
     *rootfs_fd* when there is one — so however the path resolves, the
     bytes can only come from inside the tree the caller pinned.
+
+    *on_read* is add_file_member()'s, for the content of a file.
     """
     parent_rel, _, name = rel.rpartition("/")
     dir_fd = parents.open(parent_rel)
@@ -755,7 +765,9 @@ def _add_entry(tf, parents, rootfs, rel, *, rootfs_fd=None):
                     tinfo.mode = stat.S_IMODE(cst.st_mode)
                     tinfo.mtime = int(cst.st_mtime)
                     with open(cfd, "rb", closefd=False) as fh:
-                        _require_whole(rel, add_file_member(tf, tinfo, fh))
+                        _require_whole(
+                            rel, add_file_member(tf, tinfo, fh, on_read)
+                        )
                 finally:
                     os.close(cfd)
                 return
@@ -781,7 +793,7 @@ def _add_entry(tf, parents, rootfs, rel, *, rootfs_fd=None):
             tinfo.type = tarfile.REGTYPE
             tinfo.size = fst.st_size
             with open(fd, "rb", closefd=False) as fh:
-                _require_whole(rel, add_file_member(tf, tinfo, fh))
+                _require_whole(rel, add_file_member(tf, tinfo, fh, on_read))
         finally:
             os.close(fd)
     # Other types intentionally skipped (devices, FIFOs).
@@ -822,7 +834,7 @@ def _add_whiteout(tf, arcname):
     tf.addfile(tinfo)
 
 
-def _add_file_map_entry(tf, arcname, entry, sources):
+def _add_file_map_entry(tf, arcname, entry, sources, on_read=None):
     """Add one file_map entry to the tar under *arcname*.
 
     A "file" entry's bytes come out of the descriptor *sources* opens
@@ -830,7 +842,7 @@ def _add_file_map_entry(tf, arcname, entry, sources):
     lstat of a name that is opened again afterwards. Its mode, uid and
     gid come from the entry (that is how COPY --chown and --chmod reach
     the layer) while its timestamp comes from the file, which is where
-    ADD parks a spooled member's mtime.
+    ADD parks a spooled member's mtime. *on_read* is add_file_member()'s.
     """
     kind = entry.get("kind")
     if kind == "symlink":
@@ -872,6 +884,7 @@ def _add_file_map_entry(tf, arcname, entry, sources):
         tinfo.mtime = int(fst.st_mtime)
         tinfo.uid = entry.get("uid", 0)
         tinfo.gid = entry.get("gid", 0)
-        tf.addfile(tinfo, open(fd, "rb", closefd=False))
+        with open(fd, "rb", closefd=False) as fh:
+            _require_whole(arcname, add_file_member(tf, tinfo, fh, on_read))
     finally:
         os.close(fd)

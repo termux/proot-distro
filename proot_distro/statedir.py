@@ -229,6 +229,28 @@ def open_state_parent(path: str, *, create: bool = False):
     return parent_fd, parts[-1]
 
 
+def count_state_tree(path: str) -> int:
+    """How many entries remove_state_tree(*path*) has to remove.
+
+    For the total of a progress bar over that removal, right before it: a
+    directory that cannot be opened is made readable on the way, as the
+    removal would do. *path* is reached by the same O_NOFOLLOW walk.
+
+    Never raises an OSError. Zero means that the tree is gone or could not
+    be counted. Why is for the removal to report.
+    """
+    try:
+        parent_fd, name = open_state_parent(path)
+    except (OSError, ValueError):
+        return 0
+    try:
+        return dirfd.count_removal_at(parent_fd, name)
+    except OSError:
+        return 0
+    finally:
+        os.close(parent_fd)
+
+
 def remove_state_tree(path: str, *, on_error=None, on_remove=None) -> bool:
     """Remove a state-tree path and everything under it. True when gone.
 

@@ -934,7 +934,7 @@ def _revive_level(frame, keys, child) -> None:
         frame[slot] = up
 
 
-def count_tree_at(dir_fd: int) -> int:
+def count_tree_at(dir_fd: int, *, removing: bool = False) -> int:
     """Count the files, symlinks and special entries under dir_fd.
 
     A cheap first pass so a copy can show progress against a total, the
@@ -944,6 +944,12 @@ def count_tree_at(dir_fd: int) -> int:
     would leave the bar short of the end by the number of directories.
     Anything unreadable counts as nothing and is left for the copy itself
     to report — this is the denominator, not the work.
+
+    With *removing* it is the denominator of rmtree_at(force=True), which
+    differs on both points: a directory is reported too, once it is gone,
+    and one that cannot be opened is made readable and emptied, so that is
+    done here already. Only for a tree about to be removed, then (see
+    count_removal_at).
     """
     total = 0
     # Frame layout: [fd, None, pending names, owned].
@@ -964,15 +970,18 @@ def count_tree_at(dir_fd: int) -> int:
                     os.close(fd)
                 continue
             name = pending.pop()
+            sub = None
             try:
-                if not stat.S_ISDIR(lstat_at(fd, name).st_mode):
-                    total += 1
-                    continue
-                sub = opendir_at(fd, name)
+                st = lstat_at(fd, name)
+                if stat.S_ISDIR(st.st_mode):
+                    sub = (_opendir_for_removal(fd, name, st, True)
+                           if removing else opendir_at(fd, name))
             except OSError:
+                pass
+            if sub is None or removing:
                 total += 1
-                continue
-            levels.push([sub, None, None, True])
+            if sub is not None:
+                levels.push([sub, None, None, True])
     except BaseException:
         close_frames(stack)
         raise
@@ -1309,6 +1318,24 @@ def rmtree_at(dir_fd: int, name: str, *, force: bool = False,
         raise
 
     return ok
+
+
+def count_removal_at(dir_fd: int, name: str) -> int:
+    """How many entries rmtree_at(dir_fd, name, force=True) will remove.
+
+    *name* itself is one of them, as it is for on_remove, so a removal
+    that leaves nothing behind calls on_remove this many times. Nothing is
+    followed that the removal would not descend into. Raises OSError when
+    the tree cannot be walked.
+    """
+    st = lstat_at(dir_fd, name)
+    if not stat.S_ISDIR(st.st_mode):
+        return 1
+    root_fd = _opendir_for_removal(dir_fd, name, st, True)
+    try:
+        return 1 + count_tree_at(root_fd, removing=True)
+    finally:
+        os.close(root_fd)
 
 
 def remove_tree(path: str, *, on_error=None, on_remove=None) -> bool:

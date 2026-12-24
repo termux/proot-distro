@@ -13,7 +13,7 @@ import os
 
 import pytest
 
-from proot_distro import statedir
+from proot_distro import dirfd, statedir
 from proot_distro.constants import BASE_CACHE_DIR, CONTAINERS_DIR, RUNTIME_DIR
 
 
@@ -182,3 +182,83 @@ def test_remove_state_tree_reports_what_would_not_go():
         on_error=lambda rel, exc: seen.append((rel, exc.errno)),
     )
     assert seen and seen[0][1] == errno.ENOTDIR
+
+
+# --- counting what a removal has to remove ---------------------------------
+#
+# The count makes a directory it cannot open readable, as the removal it
+# precedes does. Led out of the tree it would do that to a host directory,
+# and tell a guest how many files are in one.
+
+@pytest.fixture
+def sealed_outside(outside):
+    sealed = outside / "sealed"
+    sealed.mkdir()
+    (sealed / "secret").write_text("host content\n")
+    sealed.chmod(0o000)
+    yield outside
+    sealed.chmod(0o755)
+
+
+def _sealed_mode(outside):
+    return os.lstat(outside / "sealed").st_mode & 0o777
+
+
+def test_count_state_tree_counts_the_path_itself():
+    tree = os.path.join(CONTAINERS_DIR, "box", "rootfs", "etc")
+    os.makedirs(tree)
+    with open(os.path.join(tree, "passwd"), "w") as fh:
+        fh.write("root:x:0:0::/root:/bin/sh\n")
+    assert statedir.count_state_tree(os.path.join(CONTAINERS_DIR, "box")) == 4
+
+
+def test_count_state_tree_will_not_follow_a_planted_parent(sealed_outside):
+    os.symlink(str(sealed_outside), os.path.join(CONTAINERS_DIR, "box"))
+    assert statedir.count_state_tree(
+        os.path.join(CONTAINERS_DIR, "box", "sealed")) == 0
+    assert _sealed_mode(sealed_outside) == 0
+
+
+def test_count_state_tree_will_not_follow_a_planted_entry(sealed_outside):
+    # The path itself, and a link inside the tree, to a sealed host
+    # directory: each is one entry to unlink, and nothing behind it is
+    # looked at or made readable.
+    box = os.path.join(CONTAINERS_DIR, "box")
+    target = str(sealed_outside / "sealed")
+    os.symlink(target, box)
+    assert statedir.count_state_tree(box) == 1
+    os.unlink(box)
+    os.mkdir(box)
+    os.symlink(target, os.path.join(box, "link"))
+    assert statedir.count_state_tree(box) == 2
+    assert _sealed_mode(sealed_outside) == 0
+
+
+def test_count_state_tree_loses_the_race_for_a_swapped_directory(
+        sealed_outside, monkeypatch):
+    # A directory swapped for a link to a sealed host one between the
+    # look at it and the open: neither the open nor the chmod that
+    # follows a refused one may go through the link.
+    box = os.path.join(CONTAINERS_DIR, "box")
+    victim = os.path.join(box, "dir")
+    os.makedirs(victim)
+    real = dirfd.lstat_at
+
+    def swapping(dir_fd, name):
+        st = real(dir_fd, name)
+        if name == "dir":
+            os.rmdir(victim)
+            os.symlink(str(sealed_outside / "sealed"), victim)
+        return st
+
+    monkeypatch.setattr(dirfd, "lstat_at", swapping)
+    assert statedir.count_state_tree(box) == 2
+    assert os.path.islink(victim)
+    assert _sealed_mode(sealed_outside) == 0
+
+
+def test_count_state_tree_outside_the_state_tree_counts_nothing(
+        sealed_outside):
+    assert statedir.count_state_tree(str(sealed_outside / "sealed")) == 0
+    assert statedir.count_state_tree(CONTAINERS_DIR + "/gone") == 0
+    assert _sealed_mode(sealed_outside) == 0
