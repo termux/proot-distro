@@ -318,8 +318,9 @@ Installed containers are independent copies and do not reference the cache.
 **install.** `cli` -> `command_install` -> exclusive `ContainerLock` -> refuse
 an installed name or leftovers, sweep dead staging dirs, then create a staging
 dir (`container_staging.py`) and its `rootfs` as descriptors. Then either
-`pull_image` (cache check, manifest and index resolution, per-layer download
-and digest check, `apply_layer` -> `tar_extract`) or `install_from_local_file`
+`pull_image` (cache check, manifest and index resolution, a warning when the
+image's config names another CPU, per-layer download and digest check,
+`apply_layer` -> `tar_extract`) or `install_from_local_file`
 (OCI layout or plain tar). Then `manifest.json`, the `rootfs.py` fixups and
 the `sysdata` stubs, and last the rename of the staging dir onto
 `containers/<name>`. A failed install removes the staging dir; a killed one

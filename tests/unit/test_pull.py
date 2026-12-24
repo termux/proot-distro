@@ -19,6 +19,7 @@ import pytest
 from proot_distro.helpers import download
 from proot_distro.helpers.docker import layers as layers_mod
 from proot_distro.helpers.docker import pull as pull_mod
+from proot_distro.helpers.docker.refs import ARCH_TO_DOCKER
 from proot_distro.helpers.docker.transport import auth_denied_msg
 
 
@@ -321,3 +322,51 @@ def test_a_refusal_at_every_stage_of_a_pull_says_access_denied(
     with pytest.raises(RuntimeError) as exc:
         pull_mod.pull_image(_REF, -1, "x86_64")
     assert str(exc.value) == auth_denied_msg(_REF, code)
+
+
+# ----- an image for another CPU --------------------------------------------
+
+@pytest.fixture
+def arch_warnings(monkeypatch):
+    seen = []
+    monkeypatch.setattr(pull_mod, "warn", seen.append)
+    return seen
+
+
+@pytest.mark.parametrize("named,arch,shown", [
+    ("arm", "x86_64", "arm"),
+    ("arm", "aarch64", "arm"),
+    ("arm64", "arm", "aarch64"),
+    ("amd64", "aarch64", "x86_64"),
+    ("386", "x86_64", "i686"),
+    ("aarch64", "x86_64", "aarch64"),   # uname's name, not Docker's
+    ("s390x", "x86_64", "s390x"),       # no name of our own for it
+])
+def test_an_image_for_another_cpu_is_warned_of(arch_warnings, named, arch,
+                                               shown):
+    pull_mod._warn_other_arch(_REF, arch, {"architecture": named})
+    assert len(arch_warnings) == 1
+    assert (f"image '{_REF}' is for {shown}, not for {arch}."
+            in arch_warnings[0])
+
+
+@pytest.mark.parametrize("arch,config", [
+    *((arch, {"architecture": docker})
+      for arch, (docker, _variant) in ARCH_TO_DOCKER.items()),
+    *((arch, {"architecture": arch}) for arch in ARCH_TO_DOCKER),
+    ("arm", {"architecture": "arm", "variant": "v6"}),
+    # Says nothing about the CPU, or nothing that can be read.
+    ("x86_64", {}),
+    ("x86_64", {"architecture": ""}),
+    ("x86_64", {"architecture": " \n"}),
+    ("x86_64", {"architecture": None}),
+    ("x86_64", {"architecture": ["arm"]}),
+    ("x86_64", None),
+    ("x86_64", ["arm"]),
+    # A host this program has no Docker name for: the same CPU twice.
+    ("loongarch64", {"architecture": "loong64"}),
+])
+def test_nothing_is_said_without_a_known_mismatch(arch_warnings, arch,
+                                                  config):
+    pull_mod._warn_other_arch(_REF, arch, config)
+    assert arch_warnings == []

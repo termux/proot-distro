@@ -319,6 +319,20 @@ PRoot-Distro is treated as one, so these images install normally:
 proot-distro install docker.n8n.io/n8nio/n8n:latest
 ```
 
+**Images for one CPU only.** Most images come in a variant for each
+architecture, and the one for your CPU (or for `--architecture`) is
+picked. If there is none, the install fails and lists what is available.
+Some images are published for a single architecture, without such a
+list. These are installed anyway. If the architecture is not the one you
+need, you get a warning:
+
+```
+Warning: image 'example.com/tool:1' is for arm, not for x86_64. Its programs may not run, or may need an emulator.
+```
+
+`build` gives the same warning for images used in `FROM` and
+`COPY --from`.
+
 Layers are cached in `$BASE_CACHE_DIR/oci_layers/` and reused on
 subsequent installs. If both the resolved manifest (cached in
 `$BASE_CACHE_DIR/oci_manifests/`) and all of its layers are already
@@ -1745,7 +1759,8 @@ directly over `urllib`:
   the version is PRoot-Distro's own. Some registries only work well with
   clients that introduce themselves this way.
 - Manifest lists are resolved to the platform that matches your CPU
-  (or the `--architecture` override).
+  (or the `--architecture` override). An image published without such
+  a list is used as it is, with a warning if it is for another CPU.
 - Each layer blob is downloaded with its **SHA-256 verified** before
   being promoted into the cache. Cross-host redirects (Docker Hub →
   CDN) have their `Authorization` header stripped to satisfy CDNs that

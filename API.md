@@ -95,7 +95,7 @@ Only names in `proot_distro.api.__all__` are covered. Everything below
 
 | Method | Action |
 |---|---|
-| `install(SOURCE, name=, architecture=, allow_insecure=)` | Install from an image reference, URL or local archive. Returns `ContainerInfo`. |
+| `install(SOURCE, name=, architecture=, allow_insecure=)` | Install from an image reference, URL or local archive. Returns `ContainerInfo`. An image published for another CPU only is installed with a warning event. |
 | `list_containers()` | Installed containers, as a tuple of `ContainerInfo`. |
 | `list_images()` | Cached images, as a tuple of `ImageInfo`. |
 | `list_sessions()` | Active sessions, as a tuple of `SessionInfo`. |

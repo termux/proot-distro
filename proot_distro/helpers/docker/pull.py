@@ -25,7 +25,9 @@
 #      the registry's credential + the missing layers need to be
 #      fetched.
 #   2. On manifest miss, resolve the registry manifest. Manifest-list
-#      indexes are unwrapped to the arch-specific child manifest.
+#      indexes are unwrapped to the arch-specific child manifest. An
+#      image published without an index is taken as it is, with a
+#      warning when its config names another CPU (_warn_other_arch).
 #   3. For each layer: skip when a cached blob re-hashes to its digest,
 #      otherwise download_blob. Apply the layer onto the supplied rootfs
 #      directory.
@@ -42,10 +44,11 @@
 import os
 import urllib.error
 
+from proot_distro.arch import normalize_arch
 from proot_distro.compress import ZSTD_AVAILABLE, unsupported_msg
 from proot_distro.json_input import parse_json
 from proot_distro.operation_errors import NetworkFailure
-from proot_distro.message import log_info, log_error, warn
+from proot_distro.message import log_info, log_error, quote_path, warn
 from proot_distro.progress import fmt_size
 from proot_distro.helpers.download import (
     NETWORK_ERRORS, declared_length, require_complete_body,
@@ -416,6 +419,45 @@ def _config_digest(manifest: dict) -> str:
     return digest if isinstance(digest, str) else ""
 
 
+# How much of an architecture this program has no name for is printed. The
+# real ones are far shorter, and the config may be megabytes of one.
+_ARCH_SHOWN_MAX = 32
+
+
+def _warn_other_arch(image_ref: str, arch: str, image_config) -> None:
+    """Warn when the image's config names another CPU than *arch*.
+
+    Out of a multi-arch index *arch* is picked, and an index without it is
+    an error (_pick_platform). A reference that leads straight to an image
+    manifest offers no such choice, and that manifest does not say which
+    CPU it is for. Only the config does, and nobody read it: an ARM-only
+    image was installed on x86_64 without a word, and the first login was
+    where it showed.
+
+    A warning and not a refusal, as with `docker pull`: such an image can
+    be just what was asked for, since it runs under an emulator, and its
+    files are of use to a COPY --from whatever the CPU is.
+
+    Nothing is said about a config that names no architecture (one that
+    could not be fetched is {}), nor on a CPU this program has no Docker
+    name for, where two spellings of the same one would look like two.
+    Variants are not compared: `arm` is `arm`, whether v6 or v7.
+    """
+    if arch not in ARCH_TO_DOCKER or not isinstance(image_config, dict):
+        return
+    named = image_config.get("architecture")
+    if not isinstance(named, str) or not named.strip():
+        return
+    # Docker's names and uname's alike: some tools write the latter.
+    actual = normalize_arch(named)
+    if actual == arch:
+        return
+    if actual is None:
+        actual = quote_path(named[:_ARCH_SHOWN_MAX])
+    warn(f"image '{image_ref}' is for {actual}, not for {arch}. Its "
+         f"programs may not run, or may need an emulator.")
+
+
 def _usable_cached_layers(layers: list) -> dict:
     """Return ``{digest: fd}`` for every layer blob already usable.
 
@@ -482,6 +524,9 @@ def pull_image(
     speaks HTTP (Docker Hub stays verified-HTTPS regardless). When enforcing
     HTTPS, an untrusted certificate or an HTTP-only registry surfaces a
     RuntimeError pointing the user at ``--allow-insecure``.
+
+    An image whose config names another CPU than *arch* is pulled all the
+    same, with a warning (_warn_other_arch).
 
     *resolved* is the (manifest, image_config) require_manifest() returned
     for the same image. It is used as it is, and the cache is not asked
@@ -711,6 +756,10 @@ def _pull_layers(image_ref, rootfs_fd, arch, insecure,
     layers = manifest_layers(manifest, image_ref)
     if not layers:
         raise RuntimeError(_no_layers_msg(image_ref))
+
+    # Before the layers, so that a download not worth making can still be
+    # interrupted; and for a cached image as well as a fetched one.
+    _warn_other_arch(image_ref, arch, image_config)
 
     n_layers = len(layers)
     for i, layer in enumerate(layers):
