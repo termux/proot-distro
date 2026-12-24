@@ -5,6 +5,7 @@
 # them. A layer listing `a/new` before `a/.wh..wh..opq` was installed
 # without `a/new`, and nothing said so.
 
+import gc
 import os
 from types import SimpleNamespace
 
@@ -165,6 +166,9 @@ def test_a_deep_layer_is_gone_through_to_the_end(tmp_path):
     path = tmp_path / "1.tar"
     builders.make_tar(str(path), _members(
         ["d/" * depth + "new", "d/.wh..wh..opq"], b"upper"))
+    # Descriptors that earlier tests left to the garbage collector go now,
+    # not at some point during the extraction.
+    gc.collect()
     before = set(os.listdir("/proc/self/fd"))
 
     try:
